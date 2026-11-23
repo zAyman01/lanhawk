@@ -4,3 +4,6 @@ pub mod dns;
 pub mod probe;
 pub mod schedule;
 pub mod window;
+
+#[cfg(windows)]
+pub mod win;
