@@ -6,6 +6,7 @@ import { StatusBar } from "./components/StatusBar";
 import { FallbackBanner } from "./components/FallbackBanner";
 import { Devices } from "./pages/Devices";
 import { Metrics } from "./pages/Metrics";
+import { Speed } from "./pages/Speed";
 import { pageTransition } from "./motion";
 
 export function App() {
@@ -33,6 +34,8 @@ export function App() {
                   <Devices />
                 ) : page.id === "metrics" ? (
                   <Metrics />
+                ) : page.id === "speed" ? (
+                  <Speed />
                 ) : (
                   <Placeholder title={page.label} blurb={page.blurb} />
                 )}
@@ -47,7 +50,7 @@ export function App() {
 
 /** Pages that render their own labelled section. */
 function hasPage(id: PageId): boolean {
-  return id === "devices" || id === "metrics";
+  return id === "devices" || id === "metrics" || id === "speed";
 }
 
 function Placeholder({ title, blurb }: { title: string; blurb: string }) {
