@@ -3,6 +3,7 @@
 pub mod device;
 pub mod event;
 pub mod mac;
+pub mod registry;
 pub mod time;
 
 pub use device::{Device, DeviceId, DeviceType, Observation, ObservationSource, ObserveOutcome};

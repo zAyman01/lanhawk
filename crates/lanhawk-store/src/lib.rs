@@ -51,3 +51,7 @@ impl Store {
             .pragma_query_value(None, "user_version", |r| r.get(0))?)
     }
 }
+
+mod alerts;
+mod mutations;
+mod registry;

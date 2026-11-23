@@ -1839,6 +1839,9 @@ version = "0.1.0"
 [[package]]
 name = "lanhawk-scan"
 version = "0.1.0"
+dependencies = [
+ "lanhawk-core",
+]
 
 [[package]]
 name = "lanhawk-store"
