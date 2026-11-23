@@ -2180,6 +2180,12 @@ dependencies = [
 [[package]]
 name = "lanhawk-metrics"
 version = "0.1.0"
+dependencies = [
+ "lanhawk-core",
+ "proptest",
+ "tokio",
+ "tracing",
+]
 
 [[package]]
 name = "lanhawk-router"
