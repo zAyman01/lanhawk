@@ -1880,8 +1880,16 @@ dependencies = [
 name = "lanhawk-app"
 version = "0.1.0"
 dependencies = [
+ "lanhawk-core",
+ "lanhawk-ipc",
+ "lanhawk-scan",
+ "serde",
  "tauri",
  "tauri-build",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "windows",
 ]
 
 [[package]]
