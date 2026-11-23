@@ -9,3 +9,14 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+lanhawk-core = { version = "0.1.0", path = "../lanhawk-core" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["io-util"] }
+
+[dev-dependencies]
+proptest = "1.12.0"
+tokio = { version = "1.54.1", features = ["macros", "rt", "io-util"] }
