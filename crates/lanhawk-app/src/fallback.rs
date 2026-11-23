@@ -51,6 +51,7 @@ impl Fallback {
             | Command::SetPinned { .. }
             | Command::SetTrusted { .. }
             | Command::MergeDevices { .. } => return Err(NEEDS_SERVICE.to_owned()),
+            _ => return Err(NEEDS_SERVICE.to_owned()),
         })
     }
 }

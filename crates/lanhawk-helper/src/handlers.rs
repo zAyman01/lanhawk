@@ -66,6 +66,7 @@ impl Handlers {
             }
             // The pipe server handles subscriptions itself.
             Command::Subscribe => Reply::Ok,
+            _ => return Err(IpcError::Invalid("not supported yet".into())),
         };
         Ok(reply)
     }

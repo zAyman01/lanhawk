@@ -1,10 +1,13 @@
 //! Messages exchanged on the pipe. Fixed, typed command set: no arbitrary execution.
 
-use lanhawk_core::{Alert, Device, DeviceId, Event, Timestamp};
+use lanhawk_core::{
+    Alert, Device, DeviceId, Event, RollupBucket, Sample, SampleRollup, Settings, SpeedTest,
+    Timestamp,
+};
 use serde::{Deserialize, Serialize};
 
 /// Bumped on any incompatible change. App and helper must match exactly.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
@@ -62,9 +65,30 @@ pub enum Command {
         ids: Vec<i64>,
     },
     Subscribe,
+    /// Raw samples; at most 10 minutes.
+    SamplesRange {
+        from: Timestamp,
+        to: Timestamp,
+    },
+    SampleRollups {
+        bucket: RollupBucket,
+        from: Timestamp,
+        to: Timestamp,
+    },
+    /// `on: true` keeps 1 s probing for the live lease; repeat to renew.
+    SetLiveMode {
+        on: bool,
+    },
+    StartSpeedTest,
+    CancelSpeedTest,
+    SpeedTests {
+        limit: u32,
+    },
+    GetSettings,
+    SetSettings(Settings),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Reply {
     Devices(Vec<Device>),
@@ -72,6 +96,11 @@ pub enum Reply {
     Presence(Vec<(Timestamp, Option<Timestamp>)>),
     Alerts(Vec<Alert>),
     Ok,
+    Samples(Vec<Sample>),
+    Rollups(Vec<SampleRollup>),
+    SpeedTestStarted { run: u64 },
+    SpeedTests(Vec<SpeedTest>),
+    Settings(Settings),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -88,6 +117,9 @@ pub enum IpcError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lanhawk_core::{
+        PROBE_HOST_MAX, ROLLUPS_REPLY_MAX, SAMPLES_REPLY_MAX, Sample, SampleKind, SampleRollup,
+    };
 
     #[test]
     fn command_json_shape() {
@@ -102,6 +134,56 @@ mod tests {
         );
         let v = serde_json::to_value(Command::ListDevices).unwrap();
         assert_eq!(v, serde_json::json!({"type":"list_devices"}));
+    }
+
+    #[test]
+    fn set_live_mode_json_shape() {
+        assert_eq!(
+            serde_json::to_value(Command::SetLiveMode { on: true }).unwrap(),
+            serde_json::json!({"type":"set_live_mode","data":{"on":true}})
+        );
+    }
+
+    const WORST: f64 = -123.456_789_012_345_67;
+
+    fn frame_len(reply: Reply) -> usize {
+        serde_json::to_vec(&ServerMsg::Response {
+            id: u64::MAX,
+            result: Ok(reply),
+        })
+        .unwrap()
+        .len()
+    }
+
+    #[test]
+    fn samples_reply_worst_case_fits_frame() {
+        let s = Sample {
+            ts: Timestamp(i64::MAX),
+            target: "a".repeat(PROBE_HOST_MAX),
+            kind: SampleKind::Dns,
+            ms: Some(WORST),
+            jitter_ms: Some(WORST),
+            loss: Some(WORST),
+        };
+        let len = frame_len(Reply::Samples(vec![s; SAMPLES_REPLY_MAX]));
+        assert!(len < crate::MAX_FRAME as usize, "{len}");
+    }
+
+    #[test]
+    fn rollups_reply_worst_case_fits_frame() {
+        let r = SampleRollup {
+            start: Timestamp(i64::MAX),
+            target: "a".repeat(PROBE_HOST_MAX),
+            kind: SampleKind::Ping,
+            count: u32::MAX,
+            lost: u32::MAX,
+            avg_ms: Some(WORST),
+            min_ms: Some(WORST),
+            max_ms: Some(WORST),
+            avg_jitter_ms: Some(WORST),
+        };
+        let len = frame_len(Reply::Rollups(vec![r; ROLLUPS_REPLY_MAX]));
+        assert!(len < crate::MAX_FRAME as usize, "{len}");
     }
 
     #[test]
