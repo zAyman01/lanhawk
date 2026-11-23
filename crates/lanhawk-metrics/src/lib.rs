@@ -3,6 +3,7 @@
 pub mod dns;
 pub mod probe;
 pub mod schedule;
+pub mod speed;
 pub mod window;
 
 #[cfg(windows)]

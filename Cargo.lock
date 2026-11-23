@@ -2181,9 +2181,11 @@ dependencies = [
 name = "lanhawk-metrics"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "lanhawk-core",
  "proptest",
  "tokio",
+ "tokio-util",
  "tracing",
  "windows",
 ]
