@@ -275,7 +275,9 @@ impl AppBackend {
         sc: Option<&Scanner>,
     ) -> std::convert::Infallible {
         let Some(sc) = sc else {
-            return std::future::pending().await;
+            loop {
+                std::future::pending::<()>().await;
+            }
         };
         let mut prober = Prober::default();
         let mut schedule = ProbeSchedule::default();
