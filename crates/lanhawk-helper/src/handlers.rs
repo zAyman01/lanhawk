@@ -1,10 +1,12 @@
 //! Executes IPC commands against the store and broadcasts resulting events.
 
-use lanhawk_core::Event;
+use crate::metrics::LiveLease;
+use crate::speed::SpeedControl;
+use lanhawk_core::{Event, Settings, SpeedTrigger};
 use lanhawk_ipc::{Command, IpcError, Reply};
 use lanhawk_scan::DiscoveryEngine;
 use lanhawk_store::{Store, StoreError};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use tokio::sync::broadcast;
 
 pub type SharedEngine = Arc<Mutex<DiscoveryEngine<Store>>>;
@@ -12,16 +14,35 @@ pub type SharedEngine = Arc<Mutex<DiscoveryEngine<Store>>>;
 pub struct Handlers {
     engine: SharedEngine,
     events: broadcast::Sender<Event>,
+    pub(crate) lease: Arc<LiveLease>,
+    /// `None` when the speed test client could not be created.
+    speed: Option<Arc<SpeedControl>>,
+    /// Settings in memory; the store keeps the persisted copy.
+    pub(crate) settings: Arc<RwLock<Settings>>,
 }
 
 impl Handlers {
-    pub fn new(engine: DiscoveryEngine<Store>, events: broadcast::Sender<Event>) -> Self {
+    pub fn new(
+        engine: SharedEngine,
+        events: broadcast::Sender<Event>,
+        lease: Arc<LiveLease>,
+        speed: Option<Arc<SpeedControl>>,
+        settings: Arc<RwLock<Settings>>,
+    ) -> Self {
         Handlers {
-            engine: Arc::new(Mutex::new(engine)),
+            engine,
             events,
+            lease,
+            speed,
+            settings,
         }
     }
 
+    fn speed(&self) -> Result<&Arc<SpeedControl>, IpcError> {
+        self.speed.as_ref().ok_or(IpcError::Internal)
+    }
+
+    #[cfg(test)]
     pub fn engine(&self) -> SharedEngine {
         self.engine.clone()
     }
@@ -66,7 +87,41 @@ impl Handlers {
             }
             // The pipe server handles subscriptions itself.
             Command::Subscribe => Reply::Ok,
-            _ => return Err(IpcError::Invalid("not supported yet".into())),
+            Command::SamplesRange { from, to } => {
+                Reply::Samples(store.samples(from, to).map_err(map_err)?)
+            }
+            Command::SampleRollups { bucket, from, to } => {
+                Reply::Rollups(store.rollups(bucket, from, to).map_err(map_err)?)
+            }
+            Command::SetLiveMode { on } => {
+                if on {
+                    self.lease.renew(tokio::time::Instant::now());
+                } else {
+                    self.lease.clear();
+                }
+                Reply::Ok
+            }
+            Command::StartSpeedTest => Reply::SpeedTestStarted {
+                run: self.speed()?.start(SpeedTrigger::Manual)?,
+            },
+            Command::CancelSpeedTest => {
+                self.speed()?.cancel();
+                Reply::Ok
+            }
+            Command::SpeedTests { limit } => {
+                Reply::SpeedTests(store.speed_tests(limit).map_err(map_err)?)
+            }
+            Command::GetSettings => Reply::Settings(
+                self.settings
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone(),
+            ),
+            Command::SetSettings(s) => {
+                store.set_settings(&s).map_err(map_err)?;
+                *self.settings.write().unwrap_or_else(|p| p.into_inner()) = s.clone();
+                Reply::Settings(s)
+            }
         };
         Ok(reply)
     }
@@ -133,7 +188,81 @@ mod tests {
             })
             .collect();
         let (tx, rx) = broadcast::channel(16);
-        (Handlers::new(engine, tx), rx, ids[0], ids[1])
+        let h = Handlers::new(
+            Arc::new(Mutex::new(engine)),
+            tx,
+            Arc::new(LiveLease::default()),
+            None,
+            Arc::new(RwLock::new(Settings::default())),
+        );
+        (h, rx, ids[0], ids[1])
+    }
+
+    #[test]
+    fn samples_range_reads_store() {
+        let (h, _, _, _) = setup();
+        let s = |ts| Sample {
+            ts: Timestamp(ts),
+            target: "gateway".into(),
+            kind: SampleKind::Ping,
+            ms: Some(2.0),
+            jitter_ms: None,
+            loss: Some(0.0),
+        };
+        h.engine()
+            .lock()
+            .unwrap()
+            .registry_mut()
+            .insert_samples(&[s(10), s(20)])
+            .unwrap();
+        let r = h.handle(Command::SamplesRange {
+            from: Timestamp(0),
+            to: Timestamp(100),
+        });
+        assert_eq!(r, Ok(Reply::Samples(vec![s(10), s(20)])));
+    }
+
+    #[test]
+    fn set_settings_persists_and_updates_memory() {
+        let (h, _, _, _) = setup();
+        let want = Settings {
+            probe_host: Some("nas.lan".into()),
+            speedtest_every_hours: Some(3),
+        };
+        assert_eq!(
+            h.handle(Command::SetSettings(want.clone())),
+            Ok(Reply::Settings(want.clone()))
+        );
+        assert_eq!(
+            h.handle(Command::GetSettings),
+            Ok(Reply::Settings(want.clone()))
+        );
+        assert_eq!(*h.settings.read().unwrap(), want);
+        assert_eq!(
+            h.engine().lock().unwrap().registry().settings().unwrap(),
+            want
+        );
+    }
+
+    #[test]
+    fn set_live_mode_renews_lease() {
+        let (h, _, _, _) = setup();
+        let now = tokio::time::Instant::now();
+        assert_eq!(h.handle(Command::SetLiveMode { on: true }), Ok(Reply::Ok));
+        assert!(h.lease.is_live(now));
+        assert_eq!(h.handle(Command::SetLiveMode { on: false }), Ok(Reply::Ok));
+        assert!(!h.lease.is_live(now));
+    }
+
+    #[test]
+    fn speed_commands_without_server_are_internal() {
+        let (h, _, _, _) = setup();
+        assert_eq!(h.handle(Command::StartSpeedTest), Err(IpcError::Internal));
+        assert_eq!(h.handle(Command::CancelSpeedTest), Err(IpcError::Internal));
+        assert_eq!(
+            h.handle(Command::SpeedTests { limit: 5 }),
+            Ok(Reply::SpeedTests(vec![]))
+        );
     }
 
     #[test]

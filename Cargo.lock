@@ -2182,11 +2182,13 @@ version = "0.1.0"
 dependencies = [
  "lanhawk-core",
  "lanhawk-ipc",
+ "lanhawk-metrics",
  "lanhawk-scan",
  "lanhawk-store",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
