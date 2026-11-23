@@ -1,0 +1,7 @@
+{
+  "bundle": {
+    "resources": {
+      "../../target/release/lanhawk-helper.exe": "lanhawk-helper.exe"
+    }
+  }
+}

@@ -50,11 +50,16 @@ Needs Rust (stable, MSVC), Node 24 and pnpm 11.
 
 ```powershell
 pnpm install
+cargo run -p lanhawk-helper -- console   # helper in the foreground, as you (own terminal)
 pnpm dev                 # runs the Vite dev server and the Tauri app
+pnpm build               # release helper + NSIS installer in target/release/bundle/nsis/
+                         # (tauri.bundle.json adds the helper exe; only this build has it)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo deny check
 ```
+
+Without the console helper, the app runs in live-only fallback mode. Console mode stores data in `%LOCALAPPDATA%\Lanhawk-dev` (or `--data-dir PATH`); the installed service uses `%ProgramData%\Lanhawk`.
 
 Layout: `crates/` holds the Rust workspace (`lanhawk-app` is the Tauri app, `lanhawk-helper` the service, the rest are domain crates); `ui/` holds the React frontend.
 

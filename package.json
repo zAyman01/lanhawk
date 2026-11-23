@@ -4,7 +4,7 @@
   "license": "MIT OR Apache-2.0",
   "scripts": {
     "dev": "tauri dev",
-    "build": "tauri build",
+    "build": "cargo build -p lanhawk-helper --release && tauri build --config crates/lanhawk-app/tauri.bundle.json",
     "tauri": "tauri"
   },
   "devDependencies": {
