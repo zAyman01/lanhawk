@@ -2,6 +2,7 @@
 
 mod engine;
 mod report;
+pub mod subnet;
 
 pub use engine::DiscoveryEngine;
 pub use report::ScanReport;
