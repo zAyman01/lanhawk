@@ -3,7 +3,7 @@
 use crate::window::{RollingWindow, WINDOW_MS};
 use lanhawk_core::{Sample, SampleKind, Timestamp};
 use std::collections::HashMap;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 
 /// What to probe this round. Gateway and system DNS come from the last sweep.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -11,6 +11,21 @@ pub struct ProbeTargets {
     pub gateway: Option<Ipv4Addr>,
     pub system_dns: Option<Ipv4Addr>,
     pub custom: Option<String>,
+}
+
+impl ProbeTargets {
+    /// Targets from the scanner's view of the network: the first IPv4
+    /// gateway and the first DNS server.
+    pub fn from_network(gateways: &[IpAddr], dns: &[Ipv4Addr], custom: Option<String>) -> Self {
+        ProbeTargets {
+            gateway: gateways.iter().find_map(|g| match g {
+                IpAddr::V4(v4) => Some(*v4),
+                IpAddr::V6(_) => None,
+            }),
+            system_dns: dns.first().copied(),
+            custom,
+        }
+    }
 }
 
 /// One rolling window per ping target.
@@ -55,6 +70,24 @@ pub fn dns_sample(target: &str, at: Timestamp, ms: Option<f64>) -> Sample {
 mod tests {
     use super::*;
     use lanhawk_core::{SampleKind, Timestamp};
+    use std::net::Ipv6Addr;
+
+    #[test]
+    fn targets_from_network_take_first_ipv4() {
+        let gw = [
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
+        ];
+        let dns = [Ipv4Addr::new(192, 168, 1, 53), Ipv4Addr::new(9, 9, 9, 9)];
+        let t = ProbeTargets::from_network(&gw, &dns, Some("example.com".into()));
+        assert_eq!(t.gateway, Some(Ipv4Addr::new(192, 168, 1, 1)));
+        assert_eq!(t.system_dns, Some(Ipv4Addr::new(192, 168, 1, 53)));
+        assert_eq!(t.custom.as_deref(), Some("example.com"));
+        assert_eq!(
+            ProbeTargets::from_network(&[], &[], None),
+            ProbeTargets::default()
+        );
+    }
 
     #[test]
     fn ping_sample_carries_window_values() {

@@ -13,7 +13,9 @@ workspace = true
 [dependencies]
 lanhawk-core.workspace = true
 lanhawk-ipc.workspace = true
+lanhawk-metrics.workspace = true
 lanhawk-scan.workspace = true
+lanhawk-wifi.workspace = true
 serde = { version = "1.0.229", features = ["derive"] }
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-autostart = "2"

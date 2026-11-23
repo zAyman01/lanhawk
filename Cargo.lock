@@ -2155,7 +2155,9 @@ version = "0.1.0"
 dependencies = [
  "lanhawk-core",
  "lanhawk-ipc",
+ "lanhawk-metrics",
  "lanhawk-scan",
+ "lanhawk-wifi",
  "serde",
  "tauri",
  "tauri-build",

@@ -67,17 +67,13 @@ pub async fn run(
     let scanner = Arc::new(scanner);
     let targets = {
         let (scanner, settings) = (scanner.clone(), settings.clone());
-        move || ProbeTargets {
-            gateway: scanner.gateways().into_iter().find_map(|g| match g {
-                IpAddr::V4(v4) => Some(v4),
-                IpAddr::V6(_) => None,
-            }),
-            system_dns: scanner.dns_servers().first().copied(),
-            custom: settings
+        move || {
+            let custom = settings
                 .read()
                 .unwrap_or_else(|p| p.into_inner())
                 .probe_host
-                .clone(),
+                .clone();
+            ProbeTargets::from_network(&scanner.gateways(), &scanner.dns_servers(), custom)
         }
     };
     let mut background = vec![tokio::spawn(metrics::run(

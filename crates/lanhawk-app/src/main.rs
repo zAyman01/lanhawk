@@ -9,6 +9,7 @@ mod backend;
 mod commands;
 mod fallback;
 mod tray;
+mod wifi;
 
 use tauri::Manager;
 
@@ -43,7 +44,8 @@ fn main() {
             }
             let backend = backend::AppBackend::new();
             app.manage(backend.clone());
-            tauri::async_runtime::spawn(backend.run(app.handle().clone()));
+            tauri::async_runtime::spawn(backend.clone().run(app.handle().clone()));
+            tauri::async_runtime::spawn(wifi::watch(app.handle().clone(), backend));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -55,6 +57,16 @@ fn main() {
             commands::set_trusted,
             commands::merge_devices,
             commands::repair_helper,
+            commands::set_live,
+            commands::samples_range,
+            commands::sample_rollups,
+            commands::start_speed_test,
+            commands::cancel_speed_test,
+            commands::speed_tests,
+            commands::get_settings,
+            commands::set_settings,
+            commands::wifi_snapshot,
+            commands::open_location_settings,
         ])
         .run(tauri::generate_context!())
         .expect("failed to run Lanhawk");
