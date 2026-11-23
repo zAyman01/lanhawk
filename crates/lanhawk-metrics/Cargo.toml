@@ -16,6 +16,8 @@ tokio = { version = "1.54.1", features = ["net", "rt", "sync", "time", "macros"]
 tokio-util = "0.7.18"
 futures-util = { version = "0.3.31", default-features = false, features = ["alloc"] }
 tracing = "0.1.44"
+reqwest = { version = "0.13.5", default-features = false, features = ["native-tls", "stream"] }
+bytes = "1.12.2"
 
 [dev-dependencies]
 proptest = "1.12.0"

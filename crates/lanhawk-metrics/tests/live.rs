@@ -30,3 +30,31 @@ async fn live_dns_round_answers() {
     assert!(one.ms.is_some_and(|ms| ms < 2000.0), "{samples:?}");
     eprintln!("{samples:?}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs internet access; sends real speed test traffic"]
+async fn live_cloudflare_speed_test() {
+    use lanhawk_metrics::speed::cloudflare::CloudflareServer;
+    use lanhawk_metrics::speed::{SpeedTestConfig, run};
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+
+    let server = Arc::new(CloudflareServer::new().unwrap());
+    let m = run(
+        server,
+        &SpeedTestConfig::default(),
+        1,
+        CancellationToken::new(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    eprintln!(
+        "down {:.1} Mbps, up {:.1} Mbps, latency {:.1} ms, loaded {:.1} ms",
+        m.down_bps / 1e6,
+        m.up_bps / 1e6,
+        m.latency_ms,
+        m.loaded_latency_ms
+    );
+    assert!(m.down_bps > 0.0 && m.up_bps > 0.0);
+}
