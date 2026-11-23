@@ -28,6 +28,30 @@ impl ProbeTargets {
     }
 }
 
+/// How long a custom host's lookup (or failed lookup) is reused.
+pub const HOST_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The custom host's last lookup, so a slow or failing resolver costs one
+/// lookup a minute instead of one per ping round.
+#[derive(Debug, Default)]
+pub struct HostCache(Option<(String, Option<Ipv4Addr>, tokio::time::Instant)>);
+
+impl HostCache {
+    /// The cached result for `host`, if looked up within `HOST_TTL`.
+    pub fn get(&self, host: &str, now: tokio::time::Instant) -> Option<Option<Ipv4Addr>> {
+        match &self.0 {
+            Some((h, addr, at)) if h == host && now.saturating_duration_since(*at) < HOST_TTL => {
+                Some(*addr)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn put(&mut self, host: &str, addr: Option<Ipv4Addr>, now: tokio::time::Instant) {
+        self.0 = Some((host.to_owned(), addr, now));
+    }
+}
+
 /// One rolling window per ping target.
 #[derive(Debug, Default)]
 pub struct ProbeWindows(HashMap<String, RollingWindow>);
@@ -71,6 +95,22 @@ mod tests {
     use super::*;
     use lanhawk_core::{SampleKind, Timestamp};
     use std::net::Ipv6Addr;
+    use std::time::Duration;
+
+    #[tokio::test(start_paused = true)]
+    async fn host_cache_keeps_lookups_for_60s() {
+        let mut c = HostCache::default();
+        let t = tokio::time::Instant::now();
+        let ip = Some(Ipv4Addr::new(203, 0, 113, 7));
+        assert_eq!(c.get("example.com", t), None);
+        c.put("example.com", ip, t);
+        assert_eq!(c.get("example.com", t + Duration::from_secs(59)), Some(ip));
+        assert_eq!(c.get("example.com", t + Duration::from_secs(60)), None);
+        assert_eq!(c.get("other.example", t), None);
+        // A failed lookup is cached too, so a bad host costs one lookup a minute.
+        c.put("bad.invalid", None, t);
+        assert_eq!(c.get("bad.invalid", t + Duration::from_secs(1)), Some(None));
+    }
 
     #[test]
     fn targets_from_network_take_first_ipv4() {

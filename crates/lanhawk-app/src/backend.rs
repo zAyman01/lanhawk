@@ -8,7 +8,7 @@ use lanhawk_ipc::win::{ClientError, PIPE_NAME, PipeClient};
 use lanhawk_ipc::{Command, Reply, ServerMsg};
 use lanhawk_metrics::probe::ProbeTargets;
 use lanhawk_metrics::schedule::ProbeSchedule;
-use lanhawk_metrics::win::Prober;
+use lanhawk_metrics::win::{Prober, dns_round};
 use lanhawk_scan::ScanReport;
 use lanhawk_scan::win::Scanner;
 use serde::Serialize;
@@ -287,15 +287,19 @@ impl AppBackend {
             // No custom host here: it is a helper setting.
             let t = ProbeTargets::from_network(&sc.gateways(), &sc.dns_servers(), None);
             let at = Timestamp::now();
-            let mut samples = vec![];
-            if due.ping {
-                samples.extend(prober.ping_round(&t, at).await);
-            }
+            // DNS can take its full 2 s timeout: it runs beside the pings.
             if due.dns {
-                samples.extend(prober.dns_round(&t, at).await);
+                let (app, t) = (app.clone(), t.clone());
+                tauri::async_runtime::spawn(async move {
+                    for s in dns_round(&t, at).await {
+                        let _ = app.emit(EVENT, &Event::Sample(s));
+                    }
+                });
             }
-            for s in samples {
-                let _ = app.emit(EVENT, &Event::Sample(s));
+            if due.ping {
+                for s in prober.ping_round(&t, at).await {
+                    let _ = app.emit(EVENT, &Event::Sample(s));
+                }
             }
         }
     }

@@ -64,6 +64,8 @@ pub struct WifiSnapshot {
 pub enum WifiStatus {
     Ready(WifiSnapshot),
     NoAdapter,
+    /// The adapter exists but its radio is switched off.
+    RadioOff,
     LocationDenied,
     Error(String),
 }
@@ -140,6 +142,8 @@ pub fn status_for_error(code: u32) -> WifiStatus {
         5 => WifiStatus::LocationDenied,
         // ERROR_SERVICE_NOT_ACTIVE: WLAN AutoConfig not running (no Wi-Fi).
         1062 => WifiStatus::NoAdapter,
+        // ERROR_NDIS_DOT11_POWER_STATE_INVALID: the Wi-Fi radio is off.
+        0x8034_2002 => WifiStatus::RadioOff,
         c => WifiStatus::Error(format!("Wi-Fi API error {c}")),
     }
 }
@@ -226,6 +230,7 @@ mod tests {
     fn error_codes_map_to_status() {
         assert_eq!(status_for_error(5), WifiStatus::LocationDenied);
         assert_eq!(status_for_error(1062), WifiStatus::NoAdapter);
+        assert_eq!(status_for_error(0x8034_2002), WifiStatus::RadioOff);
         assert_eq!(
             status_for_error(87),
             WifiStatus::Error("Wi-Fi API error 87".into())

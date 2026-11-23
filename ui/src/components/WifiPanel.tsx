@@ -203,6 +203,13 @@ export function WifiPanel() {
         No Wi-Fi adapter. Wi-Fi details appear when this PC uses Wi-Fi.
       </p>
     );
+  else if (wifi.type === "radio_off")
+    body = (
+      <p className="flex items-center gap-2 text-sm text-muted">
+        <WifiOff className="size-4" aria-hidden />
+        Wi-Fi is turned off. Wi-Fi details appear when it is on.
+      </p>
+    );
   else if (wifi.type === "error") body = <p className="text-sm text-muted">{wifi.data}</p>;
   else
     body = (

@@ -3,7 +3,7 @@
 
 use lanhawk_core::{SampleKind, Timestamp};
 use lanhawk_metrics::probe::ProbeTargets;
-use lanhawk_metrics::win::Prober;
+use lanhawk_metrics::win::{Prober, dns_round};
 
 #[tokio::test]
 #[ignore = "needs internet access"]
@@ -22,10 +22,7 @@ async fn live_ping_round_has_public_targets() {
 #[tokio::test]
 #[ignore = "needs internet access"]
 async fn live_dns_round_answers() {
-    let mut p = Prober::default();
-    let samples = p
-        .dns_round(&ProbeTargets::default(), Timestamp::now())
-        .await;
+    let samples = dns_round(&ProbeTargets::default(), Timestamp::now()).await;
     let one = samples.iter().find(|s| s.target == "1.1.1.1").unwrap();
     assert!(one.ms.is_some_and(|ms| ms < 2000.0), "{samples:?}");
     eprintln!("{samples:?}");

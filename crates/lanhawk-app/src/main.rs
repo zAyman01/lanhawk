@@ -32,6 +32,12 @@ fn main() {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 let _ = window.hide();
+                // A hidden WebView may not report itself hidden, so live
+                // probing and Wi-Fi reads stop here; showing the window again
+                // lets the UI turn them back on.
+                window
+                    .state::<std::sync::Arc<backend::AppBackend>>()
+                    .set_live(false);
             }
         })
         .setup(|app| {

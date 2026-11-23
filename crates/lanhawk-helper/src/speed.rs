@@ -43,6 +43,11 @@ pub fn schedule_due(last: Option<Timestamp>, every_hours: Option<u32>, now: Time
     last.is_none_or(|l| now.0.saturating_sub(l.0) >= i64::from(hours) * HOUR_MS)
 }
 
+/// The later of two optional times.
+pub fn latest(a: Option<Timestamp>, b: Option<Timestamp>) -> Option<Timestamp> {
+    a.max(b)
+}
+
 impl<S: SpeedTestServer> SpeedControl<S> {
     pub fn new(
         rt: tokio::runtime::Handle,
@@ -161,6 +166,10 @@ pub async fn run_schedule(
     engine: SharedEngine,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    // Start time of the last scheduled run, whatever its outcome. Only
+    // finished runs are stored, so without this a cancelled or failed
+    // scheduled run would be retried every minute.
+    let mut last_attempt: Option<Timestamp> = None;
     // The first check waits a minute, so a boot is not a burst of traffic.
     let first = tokio::time::Instant::now() + SCHEDULE_CHECK;
     let mut tick = tokio::time::interval_at(first, SCHEDULE_CHECK);
@@ -178,9 +187,10 @@ pub async fn run_schedule(
                 })
                 .await;
                 match last {
-                    Ok(Ok(last)) if schedule_due(last, every, Timestamp::now()) => {
-                        if let Err(e) = control.start(SpeedTrigger::Scheduled) {
-                            tracing::debug!(error = %e, "scheduled speed test not started");
+                    Ok(Ok(last)) if schedule_due(latest(last, last_attempt), every, Timestamp::now()) => {
+                        match control.start(SpeedTrigger::Scheduled) {
+                            Ok(_) => last_attempt = Some(Timestamp::now()),
+                            Err(e) => tracing::debug!(error = %e, "scheduled speed test not started"),
                         }
                     }
                     Ok(Ok(_)) => {}
@@ -222,6 +232,25 @@ mod tests {
         ));
         assert!(schedule_due(Some(Timestamp(now.0 - H)), Some(1), now));
         assert!(!schedule_due(Some(Timestamp(now.0 - 5 * H)), Some(6), now));
+    }
+
+    #[test]
+    fn cancelled_or_failed_scheduled_attempt_waits_full_interval() {
+        let now = Timestamp(10 * H);
+        // Nothing stored (the attempt was cancelled or failed), but it
+        // started 10 minutes ago: not due again for the rest of the hour.
+        let attempt = Some(Timestamp(now.0 - 10 * 60_000));
+        assert!(!schedule_due(latest(None, attempt), Some(1), now));
+        assert!(schedule_due(
+            latest(None, Some(Timestamp(now.0 - H))),
+            Some(1),
+            now
+        ));
+        assert_eq!(
+            latest(Some(Timestamp(5)), Some(Timestamp(9))),
+            Some(Timestamp(9))
+        );
+        assert_eq!(latest(Some(Timestamp(5)), None), Some(Timestamp(5)));
     }
 
     /// Never answers, so a run stays in its first phase until cancelled.

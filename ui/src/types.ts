@@ -172,5 +172,6 @@ export interface WifiSnapshot {
 export type WifiStatus =
   | { type: "ready"; data: WifiSnapshot }
   | { type: "no_adapter" }
+  | { type: "radio_off" }
   | { type: "location_denied" }
   | { type: "error"; data: string };

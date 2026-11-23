@@ -36,29 +36,28 @@ impl LiveLease {
     }
 }
 
-/// Writes samples to the store, then broadcasts them.
+/// Broadcasts samples, then writes them to the store. Runs as its own task,
+/// so a slow store (an hourly rollup holds the engine) never delays a probe.
 async fn record(
-    engine: &SharedEngine,
-    events: &tokio::sync::broadcast::Sender<Event>,
+    engine: SharedEngine,
+    events: tokio::sync::broadcast::Sender<Event>,
     samples: Vec<Sample>,
 ) {
     if samples.is_empty() {
         return;
     }
-    let eng = engine.clone();
-    let rows = samples.clone();
+    for s in &samples {
+        let _ = events.send(Event::Sample(s.clone()));
+    }
     let saved = tokio::task::spawn_blocking(move || {
-        let mut eng = eng.lock().unwrap_or_else(|p| p.into_inner());
-        eng.registry_mut().insert_samples(&rows)
+        let mut eng = engine.lock().unwrap_or_else(|p| p.into_inner());
+        eng.registry_mut().insert_samples(&samples)
     })
     .await;
     match saved {
         Ok(Ok(())) => {}
         Ok(Err(e)) => tracing::error!(error = %e, "saving samples failed"),
         Err(e) => tracing::error!(error = %e, "sample save task panicked"),
-    }
-    for s in samples {
-        let _ = events.send(Event::Sample(s));
     }
 }
 
@@ -86,7 +85,7 @@ pub async fn run(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     use lanhawk_metrics::schedule::ProbeSchedule;
-    use lanhawk_metrics::win::Prober;
+    use lanhawk_metrics::win::{Prober, dns_round};
     use tokio::time::{MissedTickBehavior, interval};
 
     let mut prober = Prober::default();
@@ -102,13 +101,17 @@ pub async fn run(
                 let due = schedule.due(now, lease.is_live(now));
                 let t = targets();
                 let at = Timestamp::now();
+                // DNS can take its full 2 s timeout: it runs beside the pings.
+                if due.dns {
+                    let (engine, events, t) = (engine.clone(), events.clone(), t.clone());
+                    tokio::spawn(async move {
+                        let s = dns_round(&t, at).await;
+                        record(engine, events, s).await;
+                    });
+                }
                 if due.ping {
                     let s = prober.ping_round(&t, at).await;
-                    record(&engine, &events, s).await;
-                }
-                if due.dns {
-                    let s = prober.dns_round(&t, at).await;
-                    record(&engine, &events, s).await;
+                    tokio::spawn(record(engine.clone(), events.clone(), s));
                 }
             }
             _ = rollups.tick() => rollup(&engine).await,

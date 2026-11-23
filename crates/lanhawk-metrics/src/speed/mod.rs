@@ -79,6 +79,10 @@ pub enum RunError {
 
 /// A stream gives up after this many failed requests in a row.
 const STREAM_MAX_FAILURES: u32 = 4;
+/// One idle latency probe may take this long before it counts as failed.
+const LATENCY_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// This many failed latency probes in a row end the run as unreachable.
+const LATENCY_MAX_FAILURES_IN_A_ROW: u32 = 3;
 /// Window for the live throughput shown during a phase.
 const CURRENT_WINDOW: Duration = Duration::from_secs(1);
 
@@ -141,10 +145,20 @@ async fn latency_phase<S: SpeedTestServer>(
     let n = cfg.latency_probes.max(1);
     let mut got = Vec::new();
     let mut failed = 0;
+    let mut in_a_row = 0;
     for i in 0..n {
-        match server.latency().await {
-            Ok(d) => got.push(ms(d)),
-            Err(_) => failed += 1,
+        match tokio::time::timeout(LATENCY_PROBE_TIMEOUT, server.latency()).await {
+            Ok(Ok(d)) => {
+                got.push(ms(d));
+                in_a_row = 0;
+            }
+            Ok(Err(_)) | Err(_) => {
+                failed += 1;
+                in_a_row += 1;
+            }
+        }
+        if in_a_row >= LATENCY_MAX_FAILURES_IN_A_ROW {
+            return Err(RunError::Failed("speed test server unreachable".into()));
         }
         progress(SpeedTestProgress {
             run,
@@ -253,6 +267,16 @@ async fn load_phase<S: SpeedTestServer>(
                 latency_ms: None,
             });
             if elapsed >= cfg.phase {
+                // Stalled streams (accepted, never sending) end here.
+                if bytes == 0 {
+                    return Err(RunError::Failed(
+                        match dir {
+                            Dir::Down => "download failed",
+                            Dir::Up => "upload failed",
+                        }
+                        .into(),
+                    ));
+                }
                 let (t0, b0) = warm.unwrap_or((start, 0));
                 let dt = (now - t0).as_secs_f64();
                 return Ok(if dt > 0.0 {
@@ -288,6 +312,10 @@ mod tests {
         idle_latency: Duration,
         loaded_latency: Duration,
         fail: bool,
+        /// Requests are accepted but never answer (a black-holed server).
+        stall: bool,
+        /// Latency answers, transfers never move a byte.
+        stall_transfer: bool,
         active: AtomicUsize,
         served: AtomicU64,
         link_free: Mutex<Option<Instant>>,
@@ -301,6 +329,8 @@ mod tests {
                 idle_latency: Duration::from_millis(idle_ms),
                 loaded_latency: Duration::from_millis(loaded_ms),
                 fail: false,
+                stall: false,
+                stall_transfer: false,
                 active: AtomicUsize::new(0),
                 served: AtomicU64::new(0),
                 link_free: Mutex::new(None),
@@ -310,6 +340,9 @@ mod tests {
         async fn transfer(&self, bytes: u64, rate: f64, counter: &AtomicU64) -> io::Result<()> {
             if self.fail {
                 return Err(io::Error::other("down"));
+            }
+            if self.stall || self.stall_transfer {
+                return std::future::pending().await;
             }
             self.active.fetch_add(1, Ordering::SeqCst);
             struct Done<'a>(&'a AtomicUsize);
@@ -347,6 +380,9 @@ mod tests {
         async fn latency(&self) -> io::Result<Duration> {
             if self.fail {
                 return Err(io::Error::other("down"));
+            }
+            if self.stall {
+                return std::future::pending().await;
             }
             let d = if self.active.load(Ordering::SeqCst) > 0 {
                 self.loaded_latency
@@ -427,6 +463,32 @@ mod tests {
         sleep(Duration::from_secs(3)).await;
         assert_eq!(s.served.load(Ordering::SeqCst), served);
         assert_eq!(s.active.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_server_fails_within_10s() {
+        let mut fake = FakeServer::new(100.0, 20.0, 15, 15);
+        fake.stall = true;
+        let r = tokio::time::timeout(
+            Duration::from_secs(10),
+            run(Arc::new(fake), &cfg(), 1, CancellationToken::new(), |_| {}),
+        )
+        .await
+        .expect("a silent server must fail within 10 s");
+        assert!(matches!(r, Err(RunError::Failed(_))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_transfers_fail_not_zero() {
+        let mut fake = FakeServer::new(100.0, 20.0, 15, 15);
+        fake.stall_transfer = true;
+        let r = tokio::time::timeout(
+            Duration::from_secs(60),
+            run(Arc::new(fake), &cfg(), 1, CancellationToken::new(), |_| {}),
+        )
+        .await
+        .expect("run must not hang");
+        assert_eq!(r.unwrap_err(), RunError::Failed("download failed".into()));
     }
 
     #[tokio::test(start_paused = true)]
