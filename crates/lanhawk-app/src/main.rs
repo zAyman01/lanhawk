@@ -4,9 +4,11 @@
 // Hide the console window in release builds on Windows.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod alerts;
 mod backend;
 mod commands;
 mod fallback;
+mod tray;
 
 use tauri::Manager;
 
@@ -19,7 +21,26 @@ fn main() {
         .try_init();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec![tray::MINIMIZED_ARG]),
+        ))
+        .on_window_event(|window, event| {
+            // Closing hides to the tray; Quit in the tray menu exits.
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
         .setup(|app| {
+            tray::build(app.handle())?;
+            tray::init_autostart(app.handle());
+            // The window starts hidden (tauri.conf.json); show it unless
+            // launched at sign-in.
+            if !std::env::args().any(|a| a == tray::MINIMIZED_ARG) {
+                tray::show_main(app.handle());
+            }
             let backend = backend::AppBackend::new();
             app.manage(backend.clone());
             tauri::async_runtime::spawn(backend.run(app.handle().clone()));

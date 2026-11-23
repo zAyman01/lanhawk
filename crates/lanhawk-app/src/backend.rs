@@ -1,12 +1,14 @@
 //! Connection to the helper service, with a live in-memory fallback when it
 //! is unreachable. Pushes events to the UI as Tauri events.
 
+use crate::alerts::{self, DeviceCache};
 use crate::fallback::Fallback;
 use lanhawk_ipc::win::{ClientError, PIPE_NAME, PipeClient};
 use lanhawk_ipc::{Command, Reply, ServerMsg};
 use lanhawk_scan::ScanReport;
 use lanhawk_scan::win::Scanner;
 use serde::Serialize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
@@ -54,6 +56,10 @@ type Partials = (Scanner, mpsc::Receiver<ScanReport>);
 pub struct AppBackend {
     state: Mutex<(HelperState, Link)>,
     fallback: Fallback,
+    devices: DeviceCache,
+    /// Fallback memory starts empty, so its first full sweep would call every
+    /// device "new". That sweep is taken silently as the baseline.
+    fallback_baselined: AtomicBool,
 }
 
 impl AppBackend {
@@ -61,11 +67,17 @@ impl AppBackend {
         Arc::new(AppBackend {
             state: Mutex::new((HelperState::Connecting, Link::Local)),
             fallback: Fallback::new(),
+            devices: DeviceCache::default(),
+            fallback_baselined: AtomicBool::new(false),
         })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, (HelperState, Link)> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn devices(&self) -> &DeviceCache {
+        &self.devices
     }
 
     pub fn helper_state(&self) -> HelperState {
@@ -126,11 +138,15 @@ impl AppBackend {
             HelperState::Connected { helper_version },
             Link::Helper(client.clone()),
         );
+        alerts::replay(self, app).await;
         let mut poll = interval(CLOSED_POLL);
         loop {
             tokio::select! {
                 msg = rx.recv() => match msg {
-                    Ok(ServerMsg::Event(e)) => { let _ = app.emit(EVENT, &e); }
+                    Ok(ServerMsg::Event(e)) => {
+                        let _ = app.emit(EVENT, &e);
+                        alerts::on_event(self, app, &e).await;
+                    }
                     Ok(ServerMsg::Resync) | Err(broadcast::error::RecvError::Lagged(_)) => {
                         let _ = app.emit(RESYNC, ());
                     }
@@ -180,11 +196,11 @@ impl AppBackend {
                 _ = sweep.tick(), if sc.is_some() => {
                     let sc = sc.expect("guarded");
                     let report = sc.sweep().await;
-                    self.emit_local(app, &report, sc);
+                    self.emit_local(app, &report, sc).await;
                 }
                 Some(report) = next_partial(partials.as_deref_mut()) => {
                     if let Some(sc) = sc {
-                        self.emit_local(app, &report, sc);
+                        self.emit_local(app, &report, sc).await;
                     }
                 }
                 _ = retry.tick() => match PipeClient::connect(PIPE_NAME, APP_VERSION).await {
@@ -202,9 +218,14 @@ impl AppBackend {
         }
     }
 
-    fn emit_local(&self, app: &AppHandle, report: &ScanReport, sc: &Scanner) {
+    async fn emit_local(&self, app: &AppHandle, report: &ScanReport, sc: &Scanner) {
+        let baseline =
+            report.complete_sweep && !self.fallback_baselined.swap(true, Ordering::Relaxed);
         for e in self.fallback.apply(report, sc.gateways()) {
             let _ = app.emit(EVENT, &e);
+            if !(baseline && matches!(e, lanhawk_core::Event::Alert(_))) {
+                alerts::on_event(self, app, &e).await;
+            }
         }
     }
 }
