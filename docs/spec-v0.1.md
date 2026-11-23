@@ -138,7 +138,7 @@ Per-device traffic counters are polled every 60 s; the store converts cumulative
 
 ### 3.6 Eventing
 
-Collectors in the helper push typed events (`DeviceSeen`, `DeviceLost`, `NewDevice`, `Sample`, `SpeedTestProgress`, `UsageTick`, `Alert`) into the store and onto the IPC event stream. The app forwards them to the UI as Tauri events. UI state is a projection of events plus queries; no polling loops in the UI.
+Collectors in the helper push typed events (`DeviceSeen`, `DeviceLost`, `NewDevice`, `DeviceUpdated`, `DevicesMerged`, `Sample`, `SpeedTestProgress`, `UsageTick`, `Alert`) into the store and onto the IPC event stream. The app forwards them to the UI as Tauri events. UI state is a projection of events plus queries; no polling loops in the UI.
 
 ## 4. Features
 
