@@ -3,6 +3,8 @@ import { AnimatePresence, MotionConfig, motion } from "framer-motion";
 import { pages, type PageId } from "./pages";
 import { NavRail } from "./components/NavRail";
 import { StatusBar } from "./components/StatusBar";
+import { FallbackBanner } from "./components/FallbackBanner";
+import { Devices } from "./pages/Devices";
 import { pageTransition } from "./motion";
 
 export function App() {
@@ -16,6 +18,7 @@ export function App() {
         <NavRail active={active} onSelect={setActive} />
         <div className="flex min-w-0 flex-1 flex-col">
           <StatusBar />
+          <FallbackBanner />
           <main className="relative flex-1 overflow-auto p-8">
             <AnimatePresence mode="wait">
               <motion.section
@@ -23,20 +26,32 @@ export function App() {
                 initial={{ opacity: 0, y: 8 }}
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: -8 }}
-                aria-labelledby="page-title"
+                aria-labelledby={page.id === "devices" ? undefined : "page-title"}
               >
-                <h1 id="page-title" className="text-2xl font-semibold tracking-tight">
-                  {page.label}
-                </h1>
-                <p className="mt-1 text-muted">{page.blurb}</p>
-                <div className="mt-8 grid place-items-center rounded-card border border-dashed border-line bg-surface p-16 text-muted">
-                  Coming in a later milestone.
-                </div>
+                {page.id === "devices" ? (
+                  <Devices />
+                ) : (
+                  <Placeholder title={page.label} blurb={page.blurb} />
+                )}
               </motion.section>
             </AnimatePresence>
           </main>
         </div>
       </div>
     </MotionConfig>
+  );
+}
+
+function Placeholder({ title, blurb }: { title: string; blurb: string }) {
+  return (
+    <>
+      <h1 id="page-title" className="text-2xl font-semibold tracking-tight">
+        {title}
+      </h1>
+      <p className="mt-1 text-muted">{blurb}</p>
+      <div className="mt-8 grid place-items-center rounded-card border border-dashed border-line bg-surface p-16 text-muted">
+        Coming in a later milestone.
+      </div>
+    </>
   );
 }
