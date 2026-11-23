@@ -2,6 +2,7 @@ import { DnsTiles } from "../components/DnsTiles";
 import { HistoryChart } from "../components/HistoryChart";
 import { ProbeHostInput } from "../components/ProbeHostInput";
 import { ProbeTiles } from "../components/ProbeTiles";
+import { WifiPanel } from "../components/WifiPanel";
 import { useLiveMode } from "../live";
 
 export function Metrics() {
@@ -17,6 +18,7 @@ export function Metrics() {
       <HistoryChart />
       <ProbeTiles />
       <DnsTiles />
+      <WifiPanel />
       <ProbeHostInput />
     </section>
   );
