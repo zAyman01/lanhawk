@@ -2260,6 +2260,12 @@ version = "0.1.0"
 [[package]]
 name = "lanhawk-wifi"
 version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "windows",
+]
 
 [[package]]
 name = "lazy_static"
