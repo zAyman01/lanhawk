@@ -52,6 +52,7 @@ export type LanEvent =
 export type FallbackReason =
   | { type: "not_running" }
   | { type: "version_mismatch" }
+  | { type: "access_denied" }
   | { type: "error"; data: string };
 
 export type HelperState =

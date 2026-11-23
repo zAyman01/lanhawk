@@ -31,6 +31,42 @@ pub fn alert_text(alert: &Alert, device: &Device) -> (String, String) {
     (title.to_owned(), body)
 }
 
+/// Live alerts toast at most this many per window; the rest are summed
+/// into one "+N more alerts" toast when the window ends.
+const TOAST_MAX: u32 = REPLAY_MAX as u32;
+const TOAST_WINDOW_MS: i64 = 10_000;
+
+#[derive(Debug, Default)]
+pub struct ToastLimiter {
+    window_start: Option<i64>,
+    shown: u32,
+    suppressed: u32,
+}
+
+impl ToastLimiter {
+    /// True if a toast at `now_ms` may show.
+    pub fn admit(&mut self, now_ms: i64) -> bool {
+        if self
+            .window_start
+            .is_none_or(|s| now_ms - s >= TOAST_WINDOW_MS)
+        {
+            self.window_start = Some(now_ms);
+            self.shown = 0;
+        }
+        if self.shown < TOAST_MAX {
+            self.shown += 1;
+            true
+        } else {
+            self.suppressed += 1;
+            false
+        }
+    }
+
+    pub fn take_suppressed(&mut self) -> u32 {
+        std::mem::take(&mut self.suppressed)
+    }
+}
+
 fn toast(app: &AppHandle, title: &str, body: &str) {
     if let Err(e) = app.notification().builder().title(title).body(body).show() {
         tracing::warn!(error = %e, "toast failed");
@@ -81,9 +117,14 @@ async fn list_devices(backend: &AppBackend) -> Vec<Device> {
     }
 }
 
-async fn mark_shown(backend: &AppBackend, ids: Vec<i64>) {
-    if let Err(e) = backend.request(Command::MarkAlertsShown { ids }).await {
-        tracing::warn!(error = %e, "marking alerts shown failed");
+/// False when the helper could not record it.
+async fn mark_shown(backend: &AppBackend, ids: Vec<i64>) -> bool {
+    match backend.request(Command::MarkAlertsShown { ids }).await {
+        Ok(_) => true,
+        Err(e) => {
+            tracing::warn!(error = %e, "marking alerts shown failed");
+            false
+        }
     }
 }
 
@@ -100,33 +141,82 @@ pub async fn on_event(backend: &AppBackend, app: &AppHandle, e: &Event) {
             .find(|d| d.id == alert.device),
     };
     if let Some(d) = device {
-        notify(app, &alert, &d);
+        let limiter = backend.toasts();
+        let (show, first_held) = {
+            let mut l = limiter.lock().unwrap_or_else(|p| p.into_inner());
+            let show = l.admit(lanhawk_core::Timestamp::now().0);
+            (show, !show && l.suppressed == 1)
+        };
+        if show {
+            notify(app, &alert, &d);
+        } else if first_held {
+            // One summary per burst, once the window has passed.
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(TOAST_WINDOW_MS as u64)).await;
+                let n = limiter
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .take_suppressed();
+                if n > 0 {
+                    toast(&app, "Lanhawk", &format!("+{n} more alerts"));
+                }
+            });
+        }
     }
     mark_shown(backend, vec![alert.id]).await;
+}
+
+/// Fetches and marks unshown alerts batch by batch until none are left.
+/// Returns the first [`REPLAY_MAX`] alerts and the total count. Stops on the
+/// first failed request so an unreachable helper cannot loop it forever.
+async fn drain_unshown<F, FF, M, MF>(mut fetch: F, mut mark: M) -> (Vec<Alert>, usize)
+where
+    F: FnMut() -> FF,
+    FF: std::future::Future<Output = Option<Vec<Alert>>>,
+    M: FnMut(Vec<i64>) -> MF,
+    MF: std::future::Future<Output = bool>,
+{
+    let mut first = Vec::new();
+    let mut total = 0;
+    while let Some(batch) = fetch().await {
+        if batch.is_empty() {
+            break;
+        }
+        total += batch.len();
+        first.extend(batch.iter().take(REPLAY_MAX - first.len()).cloned());
+        if !mark(batch.iter().map(|a| a.id).collect()).await {
+            break;
+        }
+    }
+    (first, total)
 }
 
 /// After connecting: toast what was raised while the app was closed.
 pub async fn replay(backend: &AppBackend, app: &AppHandle) {
     let devices = list_devices(backend).await;
     backend.devices().replace(devices.clone());
-    let alerts = match backend.request(Command::UnshownAlerts).await {
-        Ok(Reply::Alerts(a)) if !a.is_empty() => a,
-        _ => return,
+    let fetch = || async {
+        match backend.request(Command::UnshownAlerts).await {
+            Ok(Reply::Alerts(a)) => Some(a),
+            _ => None,
+        }
     };
+    let mark = |ids: Vec<i64>| mark_shown(backend, ids);
+    let (first, total) = drain_unshown(fetch, mark).await;
     let by_id: HashMap<DeviceId, &Device> = devices.iter().map(|d| (d.id, d)).collect();
-    for a in alerts.iter().take(REPLAY_MAX) {
+    for a in &first {
         if let Some(d) = by_id.get(&a.device) {
             notify(app, a, d);
         }
     }
-    if alerts.len() > REPLAY_MAX {
+    if total > first.len() {
         toast(
             app,
             "Lanhawk",
-            &format!("+{} more alerts", alerts.len() - REPLAY_MAX),
+            &format!("+{} more alerts", total - first.len()),
         );
     }
-    mark_shown(backend, alerts.iter().map(|a| a.id).collect()).await;
 }
 
 #[cfg(test)]
@@ -186,6 +276,17 @@ mod tests {
     }
 
     #[test]
+    fn live_toasts_capped_per_window() {
+        let mut l = ToastLimiter::default();
+        assert!(l.admit(0) && l.admit(100) && l.admit(200));
+        assert!(!l.admit(300));
+        assert!(!l.admit(400));
+        assert_eq!(l.take_suppressed(), 2);
+        assert_eq!(l.take_suppressed(), 0);
+        assert!(l.admit(TOAST_WINDOW_MS));
+    }
+
+    #[test]
     fn alert_body_without_ip() {
         let mut d = device();
         d.ip = None;
@@ -193,5 +294,41 @@ mod tests {
             alert_text(&alert(AlertKind::NewDevice), &d).1,
             "da:00:00:00:00:09"
         );
+    }
+
+    #[test]
+    fn drain_marks_every_batch_and_keeps_first_alerts() {
+        let pending = std::cell::RefCell::new((1..=1200).collect::<Vec<i64>>());
+        let fetch = || {
+            let p = pending.borrow();
+            let batch: Vec<Alert> = p
+                .iter()
+                .take(500)
+                .map(|&id| Alert {
+                    id,
+                    ..alert(AlertKind::NewDevice)
+                })
+                .collect();
+            std::future::ready(Some(batch))
+        };
+        let mark = |ids: Vec<i64>| {
+            pending.borrow_mut().retain(|id| !ids.contains(id));
+            std::future::ready(true)
+        };
+        let (first, total) = tauri::async_runtime::block_on(drain_unshown(fetch, mark));
+        assert_eq!(total, 1200);
+        assert_eq!(
+            first.iter().map(|a| a.id).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert!(pending.borrow().is_empty());
+    }
+
+    #[test]
+    fn drain_stops_when_marking_fails() {
+        let fetch = || std::future::ready(Some(vec![alert(AlertKind::NewDevice)]));
+        let mark = |_ids: Vec<i64>| std::future::ready(false);
+        let (_, total) = tauri::async_runtime::block_on(drain_unshown(fetch, mark));
+        assert_eq!(total, 1);
     }
 }

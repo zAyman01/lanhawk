@@ -48,6 +48,15 @@ impl Handler for Fake {
     fn handle(&self, cmd: Command) -> Result<Reply, IpcError> {
         match cmd {
             Command::ListDevices => Ok(Reply::Devices(vec![device(1), device(2)])),
+            // A reply over the 1 MiB frame limit.
+            Command::DevicePresence { .. } => Ok(Reply::Presence(
+                (0..200_000).map(|t| (Timestamp(t), None)).collect(),
+            )),
+            // Stands in for a helper that stalls on a request.
+            Command::UnshownAlerts => {
+                std::thread::sleep(Duration::from_secs(3));
+                Ok(Reply::Alerts(vec![]))
+            }
             Command::SetLabel { id, label } => Ok(Reply::Device(Device {
                 label,
                 ..device(id.0)
@@ -206,4 +215,59 @@ async fn second_server_on_same_name_fails() {
         bind(&name, me()).is_err(),
         "first_pipe_instance must block squatting"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn abrupt_clients_do_not_kill_listener() {
+    let s = start(me());
+    // Open and drop immediately, racing the server's next ConnectNamedPipe.
+    let mut storm = Vec::new();
+    for _ in 0..8 {
+        let name = s.name.clone();
+        storm.push(std::thread::spawn(move || {
+            for _ in 0..2000 {
+                // Plain std open/close: no runtime, as tight as possible.
+                let _ = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&name);
+            }
+        }));
+    }
+    for t in storm {
+        t.join().unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let c = PipeClient::connect(&s.name, "test")
+        .await
+        .expect("listener alive");
+    assert!(matches!(
+        c.request(Command::ListDevices).await.unwrap(),
+        Reply::Devices(_)
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stalled_request_times_out() {
+    let s = start(me());
+    let mut c = PipeClient::connect(&s.name, "test").await.unwrap();
+    c.set_request_timeout(Duration::from_millis(200));
+    let started = std::time::Instant::now();
+    let r = c.request(Command::UnshownAlerts).await;
+    assert!(matches!(r, Err(ClientError::Timeout)), "{r:?}");
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn oversized_reply_closes_connection() {
+    let s = start(me());
+    let mut c = PipeClient::connect(&s.name, "test").await.unwrap();
+    c.set_request_timeout(Duration::from_secs(10));
+    let cmd = Command::DevicePresence {
+        id: DeviceId(1),
+        from: Timestamp(0),
+        to: Timestamp(1),
+    };
+    let r = c.request(cmd).await;
+    assert!(matches!(r, Err(ClientError::Closed)), "{r:?}");
 }

@@ -1,7 +1,7 @@
 //! Pipe server: local-only, ACL-restricted, client SID checked, versioned
 //! handshake, validated commands, optional live event stream.
 
-use super::security::{SecurityDescriptor, client_sid, pipe_sddl};
+use super::security::{SecurityDescriptor, client_sid, current_user_sid, pipe_sddl};
 use crate::{
     ClientMsg, Command, IpcError, PROTOCOL_VERSION, Reply, ServerMsg, read_frame, validate,
     write_frame,
@@ -43,7 +43,7 @@ pub fn bind(name: &str, allowed_sids: Vec<String>) -> io::Result<PipeListener> {
         .iter()
         .find(|s| s.as_str() != SYSTEM_SID)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no allowed user SID"))?;
-    let sd = SecurityDescriptor::from_sddl(&pipe_sddl(user)?)?;
+    let sd = SecurityDescriptor::from_sddl(&pipe_sddl(user, &current_user_sid()?)?)?;
     let first = create(name, &sd, true)?;
     let mut allowed_sids = allowed_sids;
     if !allowed_sids.iter().any(|s| s == SYSTEM_SID) {
@@ -89,9 +89,16 @@ impl PipeListener {
         let allowed = Arc::new(allowed_sids);
         let mut server = first;
         loop {
-            tokio::select! {
-                r = server.connect() => r?,
+            let r = tokio::select! {
+                r = server.connect() => r,
                 _ = shutdown.changed() => if *shutdown.borrow() { return Ok(()) } else { continue },
+            };
+            if let Err(e) = r {
+                // E.g. the client left before we accepted it. Keep serving:
+                // a dead listener would look like "helper not running".
+                tracing::debug!(error = %e, "pipe connect failed; new instance");
+                server = create(&name, &sd, false)?;
+                continue;
             }
             let connected = std::mem::replace(&mut server, create(&name, &sd, false)?);
             tokio::spawn(serve_client(
@@ -153,9 +160,12 @@ async fn session(
     }
 
     let (out_tx, out_rx) = mpsc::channel::<ServerMsg>(OUTGOING_QUEUE);
-    let writer = tokio::spawn(write_loop(wr, out_rx));
+    let mut writer = tokio::spawn(write_loop(wr, out_rx));
+    // A failed write (a reply over the frame limit, a broken pipe) ends the
+    // session, so the client sees the pipe close instead of waiting forever.
     let result = tokio::select! {
         r = read_loop(&mut rd, handler, out_tx) => r,
+        w = &mut writer => w.unwrap_or_else(|e| Err(io::Error::other(e))),
         _ = shutdown.changed() => Ok(()),
     };
     writer.abort();

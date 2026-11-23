@@ -1,6 +1,6 @@
 //! Windows service host and install/uninstall.
 
-use crate::paths::{HelperConfig, data_dir, secure_data_dir};
+use crate::paths::{HelperConfig, choose_allowed_sid, data_dir, secure_data_dir};
 use crate::runtime;
 use lanhawk_ipc::win::current_user_sid;
 use std::ffi::OsString;
@@ -86,7 +86,7 @@ fn run_service() -> io::Result<()> {
 
 /// Registers (or updates) and starts the service, recording the calling user
 /// as the one allowed on the pipe. Idempotent; also used for repair.
-pub fn install() -> io::Result<()> {
+pub fn install(user_sid: Option<String>) -> io::Result<()> {
     let manager = ServiceManager::local_computer(
         None::<&str>,
         ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
@@ -129,11 +129,17 @@ pub fn install() -> io::Result<()> {
             actions: Some(vec![restart.clone(), restart.clone(), restart]),
         })
         .map_err(io::Error::other)?;
+    // Without this the SCM applies the actions only to crashes, not to our
+    // clean stop with a non-zero exit code.
+    service
+        .set_failure_actions_on_non_crash_failures(true)
+        .map_err(io::Error::other)?;
 
     let dir = data_dir(None);
     secure_data_dir(&dir)?;
+    let existing = HelperConfig::load(&dir).ok();
     HelperConfig {
-        allowed_user_sid: current_user_sid()?,
+        allowed_user_sid: choose_allowed_sid(user_sid, existing, current_user_sid)?,
     }
     .save(&dir)?;
 

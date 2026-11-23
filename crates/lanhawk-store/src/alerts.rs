@@ -23,6 +23,10 @@ fn row_to_alert(r: &Row<'_>) -> rusqlite::Result<Alert> {
     })
 }
 
+/// Most alerts `unshown_alerts` returns at once; callers mark a batch shown
+/// and ask again. Keeps one IPC reply well under the frame limit.
+pub const UNSHOWN_ALERTS_MAX: usize = 500;
+
 impl Store {
     pub fn record_alert(
         &mut self,
@@ -52,12 +56,13 @@ impl Store {
         Ok(ts.map(Timestamp))
     }
 
-    /// Alerts raised while no app was there to show them, oldest first.
+    /// Alerts raised while no app was there to show them, oldest first, at
+    /// most [`UNSHOWN_ALERTS_MAX`] of them.
     pub fn unshown_alerts(&self) -> Result<Vec<Alert>, StoreError> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT id, ts, device, kind, shown FROM alerts WHERE shown = 0 ORDER BY ts, id",
+            "SELECT id, ts, device, kind, shown FROM alerts WHERE shown = 0 ORDER BY ts, id LIMIT ?1",
         )?;
-        let rows = stmt.query_map([], row_to_alert)?;
+        let rows = stmt.query_map([UNSHOWN_ALERTS_MAX as i64], row_to_alert)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 

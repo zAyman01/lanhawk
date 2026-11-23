@@ -10,7 +10,7 @@ use iphlp::{arp_sweep, interfaces, neighbor_table, send_arp};
 use lanhawk_core::{DeviceType, Mac, Observation, ObservationSource, Timestamp};
 use listeners::{Hit, nbstat, spawn_mdns, spawn_ssdp};
 use mdns_sd::ServiceDaemon;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex};
@@ -35,6 +35,8 @@ struct Names {
 
 pub struct Scanner {
     names: Arc<Mutex<Names>>,
+    /// Addresses the last sweep covered; listener hits outside are dropped.
+    scope: Arc<Mutex<HashSet<Ipv4Addr>>>,
     gateways: Mutex<Vec<IpAddr>>,
     mdns: Option<ServiceDaemon>,
     tasks: Vec<JoinHandle<()>>,
@@ -63,6 +65,7 @@ impl Scanner {
         let (hit_tx, hit_rx) = mpsc::channel::<Hit>(1024);
         let (report_tx, report_rx) = mpsc::channel(64);
         let names = Arc::new(Mutex::new(Names::default()));
+        let scope = Arc::new(Mutex::new(HashSet::new()));
         let mut tasks = vec![spawn_ssdp(hit_tx.clone())];
         let mdns = match spawn_mdns(hit_tx) {
             Ok((daemon, task)) => {
@@ -74,9 +77,15 @@ impl Scanner {
                 None
             }
         };
-        tasks.push(tokio::spawn(batch_hits(hit_rx, names.clone(), report_tx)));
+        tasks.push(tokio::spawn(batch_hits(
+            hit_rx,
+            names.clone(),
+            scope.clone(),
+            report_tx,
+        )));
         let scanner = Scanner {
             names,
+            scope,
             gateways: Mutex::new(Vec::new()),
             mdns,
             tasks,
@@ -113,9 +122,13 @@ impl Scanner {
         let me = std::env::var("COMPUTERNAME").ok();
 
         let mut found: HashMap<Mac, Observation> = HashMap::new();
+        let mut scope = HashSet::new();
         for iface in &selected {
             for net in iface.ipv4.iter().copied().filter(|n| n.prefix < 31) {
-                for (ip, mac) in arp_sweep(sweep_targets(net), net.addr, ARP_CONCURRENCY).await {
+                let targets = sweep_targets(net);
+                scope.extend(targets.iter().copied());
+                scope.insert(net.addr);
+                for (ip, mac) in arp_sweep(targets, net.addr, ARP_CONCURRENCY).await {
                     found.insert(
                         mac,
                         observation(mac, IpAddr::V4(ip), ObservationSource::Arp),
@@ -140,6 +153,7 @@ impl Scanner {
                 }
             }
         }
+        *self.scope.lock().expect("scope lock") = scope;
         let mut observations: Vec<Observation> = found.into_values().collect();
         self.enrich(&mut observations).await;
         ScanReport {
@@ -235,6 +249,7 @@ fn in_net(net: Ipv4Net, ip: IpAddr) -> bool {
 async fn batch_hits(
     mut rx: mpsc::Receiver<Hit>,
     names: Arc<Mutex<Names>>,
+    scope: Arc<Mutex<HashSet<Ipv4Addr>>>,
     out: mpsc::Sender<ScanReport>,
 ) {
     while let Some(first) = rx.recv().await {
@@ -242,6 +257,10 @@ async fn batch_hits(
         let deadline = tokio::time::Instant::now() + HIT_DEBOUNCE;
         while let Ok(Some(h)) = tokio::time::timeout_at(deadline, rx.recv()).await {
             hits.push(h);
+        }
+        let hits = in_scope(hits, &scope.lock().expect("scope lock"));
+        if hits.is_empty() {
+            continue;
         }
         {
             let mut n = names.lock().expect("names lock");
@@ -272,6 +291,15 @@ async fn batch_hits(
     }
 }
 
+/// Keeps only hits from addresses the sweep covers. Responders elsewhere
+/// (beyond the /22 cap, VPN, Hyper-V/WSL switches) are never swept, so they
+/// would flap offline on every sweep and alert every hour.
+fn in_scope(hits: Vec<Hit>, scope: &HashSet<Ipv4Addr>) -> Vec<Hit> {
+    hits.into_iter()
+        .filter(|h| matches!(h.ip, IpAddr::V4(v4) if scope.contains(&v4)))
+        .collect()
+}
+
 /// Maps listener hits to MACs via the neighbor cache, or one ARP request.
 fn resolve_hits(hits: Vec<Hit>) -> Vec<Observation> {
     let neighbors = neighbor_table().unwrap_or_default();
@@ -295,4 +323,36 @@ fn resolve_hits(hits: Vec<Hit>) -> Vec<Observation> {
         o.type_hint = o.type_hint.or(h.hint);
     }
     by_mac.into_values().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hit(ip: [u8; 4]) -> Hit {
+        Hit {
+            ip: IpAddr::V4(Ipv4Addr::from(ip)),
+            hostname: None,
+            hint: None,
+            source: ObservationSource::Ssdp,
+        }
+    }
+
+    #[test]
+    fn hits_outside_swept_range_dropped() {
+        let scope: HashSet<Ipv4Addr> = [[192, 168, 1, 5], [192, 168, 1, 9]]
+            .into_iter()
+            .map(Ipv4Addr::from)
+            .collect();
+        let kept = in_scope(
+            vec![
+                hit([192, 168, 1, 5]),
+                hit([10, 20, 0, 7]),
+                hit([172, 28, 0, 1]),
+            ],
+            &scope,
+        );
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].ip, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5)));
+    }
 }

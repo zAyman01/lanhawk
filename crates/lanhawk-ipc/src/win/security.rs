@@ -10,18 +10,27 @@ use windows::Win32::Security::Authorization::{
 use windows::Win32::Security::{
     GetTokenInformation, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
-use windows::Win32::System::Pipes::GetNamedPipeClientProcessId;
+use windows::Win32::System::Pipes::{GetNamedPipeClientProcessId, GetNamedPipeServerProcessId};
 use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::core::{HSTRING, PWSTR};
 
 /// SDDL for the pipe: SYSTEM and Administrators full access, the allowed
-/// user read/write. Protected (`P`): no inherited entries.
-pub fn pipe_sddl(allowed_user_sid: &str) -> io::Result<String> {
+/// user read/write. 0x12019b is FILE_GENERIC_READ | FILE_GENERIC_WRITE
+/// without FILE_APPEND_DATA, which on a pipe means "create instance": the
+/// user may connect but not add server instances to our pipe. Protected (`P`): no inherited entries.
+/// When the allowed user is also the server's own user (console mode), it
+/// keeps GRGW: the server needs the create-instance right for its own pipe.
+pub fn pipe_sddl(allowed_user_sid: &str, server_user_sid: &str) -> io::Result<String> {
     validate_sid(allowed_user_sid)?;
+    let rights = if allowed_user_sid == server_user_sid {
+        "GRGW"
+    } else {
+        "0x12019b"
+    };
     Ok(format!(
-        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{allowed_user_sid})"
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;{rights};;;{allowed_user_sid})"
     ))
 }
 
@@ -82,6 +91,27 @@ impl Drop for SecurityDescriptor {
 pub fn current_user_sid() -> io::Result<String> {
     // SAFETY: pseudo-handle from GetCurrentProcess needs no close.
     unsafe { process_user_sid(GetCurrentProcess()) }
+}
+
+/// A server is the real helper when it runs as LocalSystem (the service) or
+/// as this same user (console mode in development; that user could already
+/// do anything to us).
+pub(crate) fn server_trusted(server_sid: &str, me: &str) -> bool {
+    server_sid == "S-1-5-18" || server_sid == me
+}
+
+/// String SID of the user running the server end of a client pipe.
+pub(crate) fn server_sid(pipe: HANDLE) -> io::Result<String> {
+    let mut pid = 0u32;
+    // SAFETY: `pipe` is a live client pipe handle owned by the caller.
+    unsafe {
+        GetNamedPipeServerProcessId(pipe, &mut pid).map_err(io::Error::other)?;
+        let process =
+            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).map_err(io::Error::other)?;
+        let sid = process_user_sid(process);
+        let _ = CloseHandle(process);
+        sid
+    }
 }
 
 /// String SID of the user running the process on the other end of the pipe.
@@ -145,9 +175,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn server_trust() {
+        let me = "S-1-5-21-1-2-3-1000";
+        assert!(server_trusted("S-1-5-18", me));
+        assert!(server_trusted(me, me));
+        assert!(!server_trusted("S-1-5-21-1-2-3-1001", me));
+        assert!(!server_trusted("S-1-5-19", me));
+    }
+
+    #[test]
     fn pipe_sddl_format() {
         assert_eq!(
-            pipe_sddl("S-1-5-21-1-2-3-1000").unwrap(),
+            pipe_sddl("S-1-5-21-1-2-3-1000", "S-1-5-18").unwrap(),
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12019b;;;S-1-5-21-1-2-3-1000)"
+        );
+        assert_eq!(
+            pipe_sddl("S-1-5-21-1-2-3-1000", "S-1-5-21-1-2-3-1000").unwrap(),
             "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;S-1-5-21-1-2-3-1000)"
         );
     }
@@ -155,7 +198,7 @@ mod tests {
     #[test]
     fn invalid_sid_rejected() {
         for bad in ["", "S-1", "BA", "S-1-5-21)(A;;GA;;;WD", "not a sid"] {
-            assert!(pipe_sddl(bad).is_err(), "{bad}");
+            assert!(pipe_sddl(bad, "S-1-5-18").is_err(), "{bad}");
         }
     }
 
@@ -163,6 +206,6 @@ mod tests {
     fn current_user_sid_is_a_sid() {
         let sid = current_user_sid().unwrap();
         assert!(sid.starts_with("S-1-5-"), "{sid}");
-        assert!(pipe_sddl(&sid).is_ok());
+        assert!(pipe_sddl(&sid, "S-1-5-18").is_ok());
     }
 }

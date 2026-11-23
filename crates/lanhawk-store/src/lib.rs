@@ -8,6 +8,7 @@ use lanhawk_core::DeviceId;
 use rusqlite::Connection;
 use std::path::Path;
 
+pub use alerts::UNSHOWN_ALERTS_MAX;
 pub use presence::Interval;
 
 #[derive(Debug, thiserror::Error)]

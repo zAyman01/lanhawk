@@ -11,7 +11,7 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 
 /// Active sweep cadence (spec 4.1).
 const SCAN_INTERVAL: Duration = Duration::from_secs(60);
@@ -28,36 +28,63 @@ pub async fn run(
     tracing::info!(db = %db.display(), "store open");
 
     let (events, _) = broadcast::channel(EVENT_BUFFER);
-    let handlers = Arc::new(Handlers::new(DiscoveryEngine::new(store), events.clone()));
+    let handlers = Arc::new(Handlers::new(
+        {
+            let mut engine = DiscoveryEngine::new(store);
+            engine.start_baseline();
+            engine
+        },
+        events.clone(),
+    ));
     let engine = handlers.engine();
 
     let listener = bind(PIPE_NAME, vec![allowed_sid])?;
-    let ipc = tokio::spawn(listener.run(handlers.clone(), shutdown.clone()));
+    let mut ipc = tokio::spawn(listener.run(handlers.clone(), shutdown.clone()));
     tracing::info!(pipe = PIPE_NAME, "ipc listening");
 
     let (scanner, mut partials) = Scanner::start().await?;
+    let scanner = Arc::new(scanner);
+    // Sweeps run as their own task so partial reports and Stop are handled
+    // while a sweep (up to ~50 s on a /22) is in flight.
+    let (swept_tx, mut swept) = mpsc::channel::<ScanReport>(1);
+    let mut sweep_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut tick = tokio::time::interval(SCAN_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
+    let result = loop {
         tokio::select! {
             _ = tick.tick() => {
-                let report = scanner.sweep().await;
+                if sweep_task.as_ref().is_none_or(|t| t.is_finished()) {
+                    let (sc, tx) = (scanner.clone(), swept_tx.clone());
+                    sweep_task = Some(tokio::spawn(async move {
+                        let _ = tx.send(sc.sweep().await).await;
+                    }));
+                }
+            }
+            Some(report) = swept.recv() => {
                 tracing::debug!(found = report.observations.len(), "sweep done");
                 apply(&engine, &events, report, scanner.gateways()).await;
             }
             Some(report) = partials.recv() => {
                 apply(&engine, &events, report, scanner.gateways()).await;
             }
+            r = &mut ipc => {
+                // The pipe is gone: exit non-zero so the SCM restarts us
+                // rather than scanning on with no way for the app to connect.
+                break Err(io::Error::other(format!("ipc listener ended: {r:?}")));
+            }
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
-                    break;
+                    break Ok(());
                 }
             }
         }
+    };
+    if let Some(t) = sweep_task {
+        t.abort();
     }
     ipc.abort();
     tracing::info!("helper stopped");
-    Ok(())
+    result
 }
 
 async fn apply(

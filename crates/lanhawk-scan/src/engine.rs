@@ -14,6 +14,7 @@ const ALERT_COOLDOWN_MS: i64 = 3_600_000;
 pub struct DiscoveryEngine<R: DeviceRegistry> {
     registry: R,
     gateways: Vec<IpAddr>,
+    baseline: bool,
 }
 
 impl<R: DeviceRegistry> DiscoveryEngine<R> {
@@ -21,6 +22,7 @@ impl<R: DeviceRegistry> DiscoveryEngine<R> {
         DiscoveryEngine {
             registry,
             gateways: Vec::new(),
+            baseline: false,
         }
     }
 
@@ -30,6 +32,13 @@ impl<R: DeviceRegistry> DiscoveryEngine<R> {
 
     pub fn registry_mut(&mut self) -> &mut R {
         &mut self.registry
+    }
+
+    /// After a helper restart every device starts offline, so the first
+    /// reports would call each untrusted device "back online". Until the
+    /// next complete sweep, untrusted-online alerts are not raised.
+    pub fn start_baseline(&mut self) {
+        self.baseline = true;
     }
 
     /// Gateway addresses; devices at these are typed as routers.
@@ -70,7 +79,7 @@ impl<R: DeviceRegistry> DiscoveryEngine<R> {
             } else if out.came_online {
                 let (id, trusted) = (d.id, d.trusted);
                 events.push(Event::DeviceSeen(d));
-                if !trusted {
+                if !trusted && !self.baseline {
                     let cooled = match self.registry.last_alert_at(id)? {
                         None => true,
                         Some(t) => report.at.0 - t.0 >= ALERT_COOLDOWN_MS,
@@ -87,6 +96,7 @@ impl<R: DeviceRegistry> DiscoveryEngine<R> {
             }
         }
         if report.complete_sweep {
+            self.baseline = false;
             for id in self.registry.online_devices()? {
                 if !seen.contains(&id) {
                     self.registry.mark_offline(id, report.at)?;
@@ -194,6 +204,30 @@ mod tests {
         assert_eq!(alerts(&ev), [AlertKind::UntrustedOnline]);
         e.apply(&sweep(3_720_000, &[])).unwrap();
         assert!(alerts(&e.apply(&sweep(3_780_000, &[A])).unwrap()).is_empty());
+    }
+
+    #[test]
+    fn restart_baseline_quiets_untrusted_online_until_first_sweep() {
+        const B: &str = "00:11:22:33:44:66";
+        let mut e = DiscoveryEngine::new(MemoryRegistry::default());
+        e.apply(&sweep(0, &[A])).unwrap();
+        // Helper restarts hours later: store marked everything offline.
+        let id = e.registry_mut().online_devices().unwrap()[0];
+        e.registry_mut().mark_offline(id, Timestamp(10)).unwrap();
+        e.start_baseline();
+        let h = 7 * 3_600_000;
+        let partial = ScanReport {
+            complete_sweep: false,
+            ..sweep(h, &[A])
+        };
+        assert!(alerts(&e.apply(&partial).unwrap()).is_empty());
+        // A genuinely new device still alerts during the baseline.
+        let ev = e.apply(&sweep(h + 1_000, &[A, B])).unwrap();
+        assert_eq!(alerts(&ev), [AlertKind::NewDevice]);
+        // After the first full sweep, normal rules apply again.
+        e.apply(&sweep(h + 60_000, &[B])).unwrap();
+        let ev = e.apply(&sweep(h + 120_000, &[A, B])).unwrap();
+        assert_eq!(alerts(&ev), [AlertKind::UntrustedOnline]);
     }
 
     #[test]

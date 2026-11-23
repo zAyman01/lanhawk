@@ -244,4 +244,17 @@ mod tests {
         assert_eq!(rest[0].kind, AlertKind::UntrustedOnline);
         assert_eq!(s.last_alert_at(a).unwrap(), Some(Timestamp(2)));
     }
+
+    #[test]
+    fn unshown_alerts_returns_at_most_one_batch() {
+        let mut s = Store::open_in_memory().unwrap();
+        let a = add(&mut s, A, 0);
+        for t in 0..600 {
+            s.record_alert(a, AlertKind::NewDevice, Timestamp(t))
+                .unwrap();
+        }
+        let batch = s.unshown_alerts().unwrap();
+        assert_eq!(batch.len(), crate::UNSHOWN_ALERTS_MAX);
+        assert_eq!(batch[0].ts, Timestamp(0));
+    }
 }

@@ -1,7 +1,7 @@
 //! Connection to the helper service, with a live in-memory fallback when it
 //! is unreachable. Pushes events to the UI as Tauri events.
 
-use crate::alerts::{self, DeviceCache};
+use crate::alerts::{self, DeviceCache, ToastLimiter};
 use crate::fallback::Fallback;
 use lanhawk_ipc::win::{ClientError, PIPE_NAME, PipeClient};
 use lanhawk_ipc::{Command, Reply, ServerMsg};
@@ -32,6 +32,8 @@ const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub enum FallbackReason {
     NotRunning,
     VersionMismatch,
+    /// The helper is set up for another Windows user; Repair fixes it.
+    AccessDenied,
     Error(String),
 }
 
@@ -57,6 +59,7 @@ pub struct AppBackend {
     state: Mutex<(HelperState, Link)>,
     fallback: Fallback,
     devices: DeviceCache,
+    toasts: Arc<Mutex<ToastLimiter>>,
     /// Fallback memory starts empty, so its first full sweep would call every
     /// device "new". That sweep is taken silently as the baseline.
     fallback_baselined: AtomicBool,
@@ -68,12 +71,17 @@ impl AppBackend {
             state: Mutex::new((HelperState::Connecting, Link::Local)),
             fallback: Fallback::new(),
             devices: DeviceCache::default(),
+            toasts: Arc::default(),
             fallback_baselined: AtomicBool::new(false),
         })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, (HelperState, Link)> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn toasts(&self) -> Arc<Mutex<ToastLimiter>> {
+        self.toasts.clone()
     }
 
     pub fn devices(&self) -> &DeviceCache {
@@ -241,6 +249,7 @@ fn reason_of(e: ClientError) -> FallbackReason {
     match e {
         ClientError::NotRunning => FallbackReason::NotRunning,
         ClientError::VersionMismatch { .. } => FallbackReason::VersionMismatch,
+        ClientError::Io(e) if e.raw_os_error() == Some(5) => FallbackReason::AccessDenied,
         other => FallbackReason::Error(other.to_string()),
     }
 }

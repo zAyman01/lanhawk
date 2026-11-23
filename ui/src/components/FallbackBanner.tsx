@@ -34,8 +34,9 @@ export function FallbackBanner() {
           <div className="flex items-center gap-3 px-8 py-2.5 text-sm">
             <TriangleAlert className="size-4 shrink-0 text-warn" aria-hidden />
             <span className="flex-1">
-              Background service isn't running. Showing a live view only; history and changes are
-              paused.
+              {helper.data.reason.type === "access_denied"
+                ? "Background service is set up for another Windows user. Showing a live view only; Repair to use it from this account."
+                : "Background service isn't running. Showing a live view only; history and changes are paused."}
               {error && <span className="ml-2 text-bad">{error}</span>}
             </span>
             <button

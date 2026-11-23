@@ -1,21 +1,26 @@
 //! Pipe client used by the app.
 
+use super::security::{current_user_sid, server_sid, server_trusted};
 use crate::{
     ClientMsg, Command, IpcError, PROTOCOL_VERSION, Reply, ServerMsg, read_frame, write_frame,
 };
 use std::collections::HashMap;
 use std::io;
+use std::os::windows::io::AsRawHandle;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{ReadHalf, WriteHalf};
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 use tokio::sync::{broadcast, oneshot};
+use windows::Win32::Foundation::HANDLE;
 
 const ERROR_FILE_NOT_FOUND: i32 = 2;
 const ERROR_PIPE_BUSY: i32 = 231;
 const BUSY_RETRY_FOR: Duration = Duration::from_secs(2);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+/// A request still unanswered after this fails with `ClientError::Timeout`.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -32,6 +37,11 @@ pub enum ClientError {
     Ipc(#[from] IpcError),
     #[error("connection to the helper closed")]
     Closed,
+    /// Something other than the helper service owns the pipe name.
+    #[error("the pipe is not served by the Lanhawk helper")]
+    UntrustedServer,
+    #[error("the helper did not answer in time")]
+    Timeout,
 }
 
 type Pending = Arc<Mutex<Option<HashMap<u64, oneshot::Sender<Result<Reply, IpcError>>>>>>;
@@ -44,6 +54,7 @@ pub struct PipeClient {
     events: broadcast::Sender<ServerMsg>,
     helper_version: String,
     reader: tokio::task::JoinHandle<()>,
+    request_timeout: Duration,
 }
 
 impl Drop for PipeClient {
@@ -55,6 +66,12 @@ impl Drop for PipeClient {
 impl PipeClient {
     pub async fn connect(name: &str, app_version: &str) -> Result<PipeClient, ClientError> {
         let pipe = open(name).await?;
+        // Anyone can create a pipe with our name while the service is down;
+        // talk only to LocalSystem (the service) or ourselves (console mode).
+        let server = server_sid(HANDLE(pipe.as_raw_handle()))?;
+        if !server_trusted(&server, &current_user_sid()?) {
+            return Err(ClientError::UntrustedServer);
+        }
         let (mut rd, mut wr) = tokio::io::split(pipe);
         let hello = ClientMsg::Hello {
             protocol: PROTOCOL_VERSION,
@@ -91,7 +108,12 @@ impl PipeClient {
             events,
             helper_version,
             reader,
+            request_timeout: REQUEST_TIMEOUT,
         })
+    }
+
+    pub fn set_request_timeout(&mut self, timeout: Duration) {
+        self.request_timeout = timeout;
     }
 
     pub fn helper_version(&self) -> &str {
@@ -115,14 +137,23 @@ impl PipeClient {
             let mut p = self.pending.lock().expect("pending lock");
             p.as_mut().ok_or(ClientError::Closed)?.insert(id, tx);
         }
-        let msg = ClientMsg::Request { id, command };
-        if let Err(e) = write_frame(&mut *self.writer.lock().await, &msg).await {
+        let forget = || {
             if let Some(p) = self.pending.lock().expect("pending lock").as_mut() {
                 p.remove(&id);
             }
-            return Err(e.into());
+        };
+        let msg = ClientMsg::Request { id, command };
+        let exchange = async {
+            write_frame(&mut *self.writer.lock().await, &msg).await?;
+            Ok(rx.await.map_err(|_| ClientError::Closed)??)
+        };
+        let result = tokio::time::timeout(self.request_timeout, exchange)
+            .await
+            .unwrap_or(Err(ClientError::Timeout));
+        if result.is_err() {
+            forget();
         }
-        Ok(rx.await.map_err(|_| ClientError::Closed)??)
+        result
     }
 }
 

@@ -105,6 +105,9 @@ pub fn repair_helper() -> Res<()> {
     use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
     use windows::core::{HSTRING, PCWSTR, w};
 
+    // Record this user as the one allowed on the pipe, whoever approves the
+    // elevation prompt.
+    let sid = lanhawk_ipc::win::current_user_sid().map_err(|e| e.to_string())?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let helper = exe.with_file_name("lanhawk-helper.exe");
     if !helper.exists() {
@@ -116,7 +119,7 @@ pub fn repair_helper() -> Res<()> {
             None,
             w!("runas"),
             &HSTRING::from(helper.as_os_str()),
-            w!("repair"),
+            &HSTRING::from(format!("repair --user-sid {sid}")),
             PCWSTR::null(),
             SW_HIDE,
         )

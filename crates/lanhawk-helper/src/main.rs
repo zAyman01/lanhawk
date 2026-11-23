@@ -4,7 +4,8 @@
 //! Usage:
 //!   lanhawk-helper service                 (started by the SCM)
 //!   lanhawk-helper console [--data-dir P]  (foreground, current user, for development)
-//!   lanhawk-helper install | uninstall | repair   (elevated)
+//!   lanhawk-helper install | repair [--user-sid SID]   (elevated)
+//!   lanhawk-helper uninstall                           (elevated)
 
 mod handlers;
 mod paths;
@@ -22,7 +23,13 @@ fn main() -> ExitCode {
     let cmd = args.first().map(String::as_str).unwrap_or("");
     let result = match cmd {
         "service" => {
-            let _log = init_logging(&paths::data_dir(None), false);
+            // Lock the data dir down before writing logs into it. If that
+            // fails, run without a log file; the service then fails cleanly
+            // in `run_service`, which re-checks it.
+            let dir = paths::data_dir(None);
+            let _log = paths::secure_data_dir(&dir)
+                .ok()
+                .and_then(|()| init_logging(&dir, false));
             service::run_dispatcher()
         }
         "console" => {
@@ -36,7 +43,11 @@ fn main() -> ExitCode {
             };
             console(paths::data_dir(Some(dir)))
         }
-        "install" | "repair" => service::install(),
+        "install" | "repair" => match (args.get(1).map(String::as_str), args.get(2)) {
+            (None, _) => service::install(None),
+            (Some("--user-sid"), Some(sid)) => service::install(Some(sid.clone())),
+            _ => return usage(),
+        },
         "uninstall" => service::uninstall(),
         _ => return usage(),
     };
@@ -58,7 +69,7 @@ fn main() -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: lanhawk-helper <service | console [--data-dir PATH] | install | uninstall | repair>"
+        "usage: lanhawk-helper <service | console [--data-dir PATH] | install | uninstall | repair [--user-sid SID]>"
     );
     ExitCode::from(2)
 }
