@@ -8,21 +8,17 @@ use std::sync::Arc;
 use tokio::sync::Semaphore;
 use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
-    FreeMibTable, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
-    GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, GetIpNetTable2, IP_ADAPTER_ADDRESSES_LH,
-    MIB_IPNET_TABLE2, SendARP,
+    FreeMibTable, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST,
+    GetAdaptersAddresses, GetIpNetTable2, IP_ADAPTER_ADDRESSES_LH, MIB_IPNET_TABLE2, SendARP,
 };
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::Networking::WinSock::{
     AF_INET, NlnsDelay, NlnsProbe, NlnsReachable, NlnsStale, SOCKADDR, SOCKADDR_IN, SOCKET_ADDRESS,
 };
 
-/// IPv4 adapters with their addresses and default gateway.
+/// IPv4 adapters with their addresses, default gateway and DNS servers.
 pub fn interfaces() -> io::Result<Vec<IfInfo>> {
-    let flags = GAA_FLAG_INCLUDE_GATEWAYS
-        | GAA_FLAG_SKIP_ANYCAST
-        | GAA_FLAG_SKIP_MULTICAST
-        | GAA_FLAG_SKIP_DNS_SERVER;
+    let flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST;
     let mut len: u32 = 16 * 1024;
     let mut buf: Vec<u64>;
     loop {
@@ -70,6 +66,14 @@ pub fn interfaces() -> io::Result<Vec<IfInfo>> {
                 }
                 g = ga.Next;
             }
+            let mut dns = Vec::new();
+            let mut d = a.FirstDnsServerAddress;
+            while let Some(da) = d.as_ref() {
+                if let Some(addr) = sockaddr_v4(&da.Address) {
+                    dns.push(addr);
+                }
+                d = da.Next;
+            }
             let mac = (a.PhysicalAddressLength == 6)
                 .then(|| {
                     let b = &a.PhysicalAddress;
@@ -83,6 +87,7 @@ pub fn interfaces() -> io::Result<Vec<IfInfo>> {
                 mac,
                 ipv4,
                 gateway,
+                dns,
                 name: a.FriendlyName.to_string().unwrap_or_default(),
             });
             p = a.Next;

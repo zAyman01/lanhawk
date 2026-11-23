@@ -61,11 +61,20 @@ cargo deny check
 
 Without the console helper, the app runs in live-only fallback mode. Console mode stores data in `%LOCALAPPDATA%\Lanhawk-dev` (or `--data-dir PATH`); the installed service uses `%ProgramData%\Lanhawk`.
 
+The Metrics page probes the gateway, `1.1.1.1`, `8.8.8.8` and an optional extra host every second while it is open (every 10 seconds otherwise, recorded by the helper even with the app closed), times DNS lookups, and shows the Wi-Fi panel. Wi-Fi details are read by the app, not the helper, because Windows only shares them with apps that have location permission. The Speed page runs speed tests in the helper, on demand or on a schedule (off by default).
+
+Live checks that need real hardware are `#[ignore]`d tests: `cargo test -p lanhawk-metrics --test live -- --ignored --nocapture` (probes and a Cloudflare speed test) and `cargo test -p lanhawk-wifi --test live -- --ignored --nocapture` (Wi-Fi snapshot).
+
 Layout: `crates/` holds the Rust workspace (`lanhawk-app` is the Tauri app, `lanhawk-helper` the service, the rest are domain crates); `ui/` holds the React frontend.
+
+## Before release
+
+- **Speed test server terms.** The development default is Cloudflare's speed test endpoints. Confirm Cloudflare's terms allow use in a distributed third-party app; otherwise switch the default `SpeedTestServer` to M-Lab ndt7 and say so in onboarding.
 
 ## Next steps
 
 1. M1: helper + discovery + live device list (see the spec, section 8).
+2. M2: metrics, Wi-Fi panel and speed tests (`docs/superpowers/plans/2026-11-23-m2-metrics-speedtest.md`).
 
 ## License
 

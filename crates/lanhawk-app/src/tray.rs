@@ -2,7 +2,10 @@
 
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
+
+/// No payload: the window was shown again; the UI re-asserts live mode.
+pub const SHOWN: &str = "lanhawk://shown";
 
 pub const MINIMIZED_ARG: &str = "--minimized";
 const AUTOSTART_MARKER: &str = "autostart_initialized";
@@ -13,6 +16,7 @@ pub fn show_main(app: &AppHandle) {
         let _ = w.show();
         let _ = w.set_focus();
     }
+    let _ = app.emit(SHOWN, ());
 }
 
 pub fn build(app: &AppHandle) -> tauri::Result<()> {

@@ -1,8 +1,11 @@
 //! Tauri commands called by the UI. Errors cross as plain strings.
 
 use crate::backend::{AppBackend, HelperState};
-use lanhawk_core::{Device, DeviceId, Timestamp};
+use lanhawk_core::{
+    Device, DeviceId, RollupBucket, Sample, SampleRollup, Settings, SpeedTest, Timestamp,
+};
 use lanhawk_ipc::{Command, Reply};
+use lanhawk_wifi::WifiStatus;
 use std::sync::Arc;
 use tauri::State;
 
@@ -95,6 +98,114 @@ pub async fn merge_devices(b: Backend<'_>, from: i64, into: i64) -> Res<Device> 
         into: DeviceId(into),
     };
     device(&b, cmd).await
+}
+
+/// Turns live data on while the Metrics or Wi-Fi view is open.
+#[tauri::command]
+pub fn set_live(b: Backend<'_>, on: bool) {
+    b.set_live(on);
+}
+
+#[tauri::command]
+pub async fn samples_range(b: Backend<'_>, from: i64, to: i64) -> Res<Vec<Sample>> {
+    let cmd = Command::SamplesRange {
+        from: Timestamp(from),
+        to: Timestamp(to),
+    };
+    match b.request(cmd).await? {
+        Reply::Samples(s) => Ok(s),
+        r => Err(unexpected(r)),
+    }
+}
+
+#[tauri::command]
+pub async fn sample_rollups(
+    b: Backend<'_>,
+    bucket: RollupBucket,
+    from: i64,
+    to: i64,
+) -> Res<Vec<SampleRollup>> {
+    let cmd = Command::SampleRollups {
+        bucket,
+        from: Timestamp(from),
+        to: Timestamp(to),
+    };
+    match b.request(cmd).await? {
+        Reply::Rollups(r) => Ok(r),
+        r => Err(unexpected(r)),
+    }
+}
+
+#[tauri::command]
+pub async fn start_speed_test(b: Backend<'_>) -> Res<u64> {
+    match b.request(Command::StartSpeedTest).await? {
+        Reply::SpeedTestStarted { run } => Ok(run),
+        r => Err(unexpected(r)),
+    }
+}
+
+#[tauri::command]
+pub async fn cancel_speed_test(b: Backend<'_>) -> Res<()> {
+    match b.request(Command::CancelSpeedTest).await? {
+        Reply::Ok => Ok(()),
+        r => Err(unexpected(r)),
+    }
+}
+
+#[tauri::command]
+pub async fn speed_tests(b: Backend<'_>, limit: u32) -> Res<Vec<SpeedTest>> {
+    match b.request(Command::SpeedTests { limit }).await? {
+        Reply::SpeedTests(t) => Ok(t),
+        r => Err(unexpected(r)),
+    }
+}
+
+#[tauri::command]
+pub async fn get_settings(b: Backend<'_>) -> Res<Settings> {
+    match b.request(Command::GetSettings).await? {
+        Reply::Settings(s) => Ok(s),
+        r => Err(unexpected(r)),
+    }
+}
+
+#[tauri::command]
+pub async fn set_settings(b: Backend<'_>, settings: Settings) -> Res<Settings> {
+    match b.request(Command::SetSettings(settings)).await? {
+        Reply::Settings(s) => Ok(s),
+        r => Err(unexpected(r)),
+    }
+}
+
+/// One immediate read for the panel's first frame; no scan.
+#[tauri::command]
+pub async fn wifi_snapshot() -> Res<WifiStatus> {
+    tokio::task::spawn_blocking(|| lanhawk_wifi::win::snapshot(false))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Opens Settings > Privacy > Location, where Wi-Fi details are allowed.
+#[tauri::command]
+pub fn open_location_settings() -> Res<()> {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::{PCWSTR, w};
+
+    // SAFETY: static strings; no window handle is passed.
+    let code = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            w!("ms-settings:privacy-location"),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    match code.0 as isize {
+        c if c > 32 => Ok(()),
+        c => Err(format!("Could not open location settings (code {c}).")),
+    }
 }
 
 /// Re-registers the helper service via an elevation prompt. The backend's

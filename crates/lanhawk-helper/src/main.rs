@@ -8,11 +8,13 @@
 //!   lanhawk-helper uninstall                           (elevated)
 
 mod handlers;
+mod metrics;
 mod paths;
 #[cfg(windows)]
 mod runtime;
 #[cfg(windows)]
 mod service;
+mod speed;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

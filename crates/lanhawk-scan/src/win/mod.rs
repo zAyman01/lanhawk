@@ -5,7 +5,7 @@ pub mod iphlp;
 pub mod listeners;
 
 use crate::ScanReport;
-use crate::subnet::{Ipv4Net, select_interfaces, sweep_targets};
+use crate::subnet::{Ipv4Net, dns_servers, select_interfaces, sweep_targets};
 use iphlp::{arp_sweep, interfaces, neighbor_table, send_arp};
 use lanhawk_core::{DeviceType, Mac, Observation, ObservationSource, Timestamp};
 use listeners::{Hit, nbstat, spawn_mdns, spawn_ssdp};
@@ -38,6 +38,7 @@ pub struct Scanner {
     /// Addresses the last sweep covered; listener hits outside are dropped.
     scope: Arc<Mutex<HashSet<Ipv4Addr>>>,
     gateways: Mutex<Vec<IpAddr>>,
+    dns: Mutex<Vec<Ipv4Addr>>,
     mdns: Option<ServiceDaemon>,
     tasks: Vec<JoinHandle<()>>,
 }
@@ -87,10 +88,16 @@ impl Scanner {
             names,
             scope,
             gateways: Mutex::new(Vec::new()),
+            dns: Mutex::new(Vec::new()),
             mdns,
             tasks,
         };
         Ok((scanner, report_rx))
+    }
+
+    /// DNS servers of the interfaces the last sweep covered.
+    pub fn dns_servers(&self) -> Vec<Ipv4Addr> {
+        self.dns.lock().expect("dns lock").clone()
     }
 
     /// Default gateways seen by the last sweep.
@@ -114,6 +121,7 @@ impl Scanner {
             .iter()
             .filter_map(|i| i.gateway.map(IpAddr::V4))
             .collect();
+        *self.dns.lock().expect("dns lock") = dns_servers(&selected);
         let neighbors = tokio::task::spawn_blocking(neighbor_table)
             .await
             .ok()

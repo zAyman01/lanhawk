@@ -5,6 +5,8 @@ import { NavRail } from "./components/NavRail";
 import { StatusBar } from "./components/StatusBar";
 import { FallbackBanner } from "./components/FallbackBanner";
 import { Devices } from "./pages/Devices";
+import { Metrics } from "./pages/Metrics";
+import { Speed } from "./pages/Speed";
 import { pageTransition } from "./motion";
 
 export function App() {
@@ -26,10 +28,14 @@ export function App() {
                 initial={{ opacity: 0, y: 8 }}
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: -8 }}
-                aria-labelledby={page.id === "devices" ? undefined : "page-title"}
+                aria-labelledby={hasPage(page.id) ? undefined : "page-title"}
               >
                 {page.id === "devices" ? (
                   <Devices />
+                ) : page.id === "metrics" ? (
+                  <Metrics />
+                ) : page.id === "speed" ? (
+                  <Speed />
                 ) : (
                   <Placeholder title={page.label} blurb={page.blurb} />
                 )}
@@ -40,6 +46,11 @@ export function App() {
       </div>
     </MotionConfig>
   );
+}
+
+/** Pages that render their own labelled section. */
+function hasPage(id: PageId): boolean {
+  return id === "devices" || id === "metrics" || id === "speed";
 }
 
 function Placeholder({ title, blurb }: { title: string; blurb: string }) {

@@ -3,8 +3,12 @@
 
 use crate::alerts::{self, DeviceCache, ToastLimiter};
 use crate::fallback::Fallback;
+use lanhawk_core::{Event, Timestamp};
 use lanhawk_ipc::win::{ClientError, PIPE_NAME, PipeClient};
 use lanhawk_ipc::{Command, Reply, ServerMsg};
+use lanhawk_metrics::probe::ProbeTargets;
+use lanhawk_metrics::schedule::ProbeSchedule;
+use lanhawk_metrics::win::{Prober, dns_round};
 use lanhawk_scan::ScanReport;
 use lanhawk_scan::win::Scanner;
 use serde::Serialize;
@@ -12,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::{Instant, MissedTickBehavior, interval, interval_at};
 
 /// Payload: `lanhawk_core::Event`.
@@ -25,6 +29,9 @@ pub const HELPER_STATE: &str = "lanhawk://helper_state";
 const RETRY_EVERY: Duration = Duration::from_secs(10);
 const SWEEP_EVERY: Duration = Duration::from_secs(60);
 const CLOSED_POLL: Duration = Duration::from_secs(1);
+/// Renewal of the helper's 30 s live lease while the Metrics page is open.
+const LIVE_RENEW: Duration = Duration::from_secs(10);
+const PROBE_TICK: Duration = Duration::from_secs(1);
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -63,6 +70,8 @@ pub struct AppBackend {
     /// Fallback memory starts empty, so its first full sweep would call every
     /// device "new". That sweep is taken silently as the baseline.
     fallback_baselined: AtomicBool,
+    /// True while the UI shows live data (1 s probes, Wi-Fi panel).
+    live: watch::Sender<bool>,
 }
 
 impl AppBackend {
@@ -73,6 +82,7 @@ impl AppBackend {
             devices: DeviceCache::default(),
             toasts: Arc::default(),
             fallback_baselined: AtomicBool::new(false),
+            live: watch::Sender::new(false),
         })
     }
 
@@ -86,6 +96,19 @@ impl AppBackend {
 
     pub fn devices(&self) -> &DeviceCache {
         &self.devices
+    }
+
+    pub fn set_live(&self, on: bool) {
+        self.live
+            .send_if_modified(|v| std::mem::replace(v, on) != on);
+    }
+
+    pub fn is_live(&self) -> bool {
+        *self.live.borrow()
+    }
+
+    pub fn live_watch(&self) -> watch::Receiver<bool> {
+        self.live.subscribe()
     }
 
     pub fn helper_state(&self) -> HelperState {
@@ -147,9 +170,20 @@ impl AppBackend {
             Link::Helper(client.clone()),
         );
         alerts::replay(self, app).await;
+        let mut live = self.live_watch();
+        live.mark_changed();
+        let mut renew = interval_at(Instant::now() + LIVE_RENEW, LIVE_RENEW);
+        renew.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut poll = interval(CLOSED_POLL);
         loop {
             tokio::select! {
+                r = live.changed() => {
+                    if r.is_ok() {
+                        let on = *live.borrow_and_update();
+                        send_live(&client, on).await;
+                    }
+                }
+                _ = renew.tick() => if self.is_live() { send_live(&client, true).await },
                 msg = rx.recv() => match msg {
                     Ok(ServerMsg::Event(e)) => {
                         let _ = app.emit(EVENT, &e);
@@ -199,29 +233,75 @@ impl AppBackend {
         sweep.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut retry = interval_at(Instant::now() + RETRY_EVERY, RETRY_EVERY);
         retry.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                _ = sweep.tick(), if sc.is_some() => {
-                    let sc = sc.expect("guarded");
-                    let report = sc.sweep().await;
-                    self.emit_local(app, &report, sc).await;
-                }
-                Some(report) = next_partial(partials.as_deref_mut()) => {
-                    if let Some(sc) = sc {
+        let scan_and_retry = async {
+            loop {
+                tokio::select! {
+                    _ = sweep.tick(), if sc.is_some() => {
+                        let sc = sc.expect("guarded");
+                        let report = sc.sweep().await;
                         self.emit_local(app, &report, sc).await;
                     }
-                }
-                _ = retry.tick() => match PipeClient::connect(PIPE_NAME, APP_VERSION).await {
-                    Ok(c) => return Some(c),
-                    Err(e) => {
-                        let now = reason_of(e);
-                        if now != reason {
-                            reason = now;
-                            let _ = app.emit(HELPER_STATE, HelperState::Fallback { reason: reason.clone() });
-                            self.lock().0 = HelperState::Fallback { reason: reason.clone() };
+                    Some(report) = next_partial(partials.as_deref_mut()) => {
+                        if let Some(sc) = sc {
+                            self.emit_local(app, &report, sc).await;
                         }
                     }
-                },
+                    _ = retry.tick() => match PipeClient::connect(PIPE_NAME, APP_VERSION).await {
+                        Ok(c) => return Some(c),
+                        Err(e) => {
+                            let now = reason_of(e);
+                            if now != reason {
+                                reason = now;
+                                let _ = app.emit(HELPER_STATE, HelperState::Fallback { reason: reason.clone() });
+                                self.lock().0 = HelperState::Fallback { reason: reason.clone() };
+                            }
+                        }
+                    },
+                }
+            }
+        };
+        // Probing runs beside the loop above, so a sweep (seconds long)
+        // never stalls the 1 s live graph.
+        tokio::select! {
+            client = scan_and_retry => client,
+            never = self.fallback_probes(app, sc) => match never {},
+        }
+    }
+
+    /// In-process probes on the live-mode cadence, pushed as sample events.
+    async fn fallback_probes(
+        &self,
+        app: &AppHandle,
+        sc: Option<&Scanner>,
+    ) -> std::convert::Infallible {
+        let Some(sc) = sc else {
+            loop {
+                std::future::pending::<()>().await;
+            }
+        };
+        let mut prober = Prober::default();
+        let mut schedule = ProbeSchedule::default();
+        let mut tick = interval(PROBE_TICK);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            let due = schedule.due(Instant::now(), self.is_live());
+            // No custom host here: it is a helper setting.
+            let t = ProbeTargets::from_network(&sc.gateways(), &sc.dns_servers(), None);
+            let at = Timestamp::now();
+            // DNS can take its full 2 s timeout: it runs beside the pings.
+            if due.dns {
+                let (app, t) = (app.clone(), t.clone());
+                tauri::async_runtime::spawn(async move {
+                    for s in dns_round(&t, at).await {
+                        let _ = app.emit(EVENT, &Event::Sample(s));
+                    }
+                });
+            }
+            if due.ping {
+                for s in prober.ping_round(&t, at).await {
+                    let _ = app.emit(EVENT, &Event::Sample(s));
+                }
             }
         }
     }
@@ -231,10 +311,17 @@ impl AppBackend {
             report.complete_sweep && !self.fallback_baselined.swap(true, Ordering::Relaxed);
         for e in self.fallback.apply(report, sc.gateways()) {
             let _ = app.emit(EVENT, &e);
-            if !(baseline && matches!(e, lanhawk_core::Event::Alert(_))) {
+            if !(baseline && matches!(e, Event::Alert(_))) {
                 alerts::on_event(self, app, &e).await;
             }
         }
+    }
+}
+
+/// Tells the helper to probe every second (renewing its lease) or not.
+async fn send_live(client: &PipeClient, on: bool) {
+    if let Err(e) = client.request(Command::SetLiveMode { on }).await {
+        tracing::warn!(error = %e, on, "set live mode failed");
     }
 }
 

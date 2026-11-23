@@ -1,15 +1,19 @@
 //! The helper's main loop: store, discovery, IPC server.
 
 use crate::handlers::{Handlers, SharedEngine};
+use crate::metrics::{self, LiveLease};
+use crate::speed::{self, SpeedControl};
 use lanhawk_core::Event;
 use lanhawk_ipc::win::{PIPE_NAME, bind};
+use lanhawk_metrics::probe::ProbeTargets;
+use lanhawk_metrics::speed::cloudflare::CloudflareServer;
 use lanhawk_scan::win::Scanner;
 use lanhawk_scan::{DiscoveryEngine, ScanReport};
 use lanhawk_store::Store;
 use std::io;
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, watch};
 
@@ -27,16 +31,33 @@ pub async fn run(
     let store = Store::open(&db).map_err(io::Error::other)?;
     tracing::info!(db = %db.display(), "store open");
 
+    let settings = Arc::new(RwLock::new(store.settings().map_err(io::Error::other)?));
     let (events, _) = broadcast::channel(EVENT_BUFFER);
+    let engine: SharedEngine = Arc::new(Mutex::new({
+        let mut engine = DiscoveryEngine::new(store);
+        engine.start_baseline();
+        engine
+    }));
+    let lease = Arc::new(LiveLease::default());
+    let speed = match CloudflareServer::new() {
+        Ok(server) => Some(SpeedControl::new(
+            tokio::runtime::Handle::current(),
+            Arc::new(server),
+            engine.clone(),
+            events.clone(),
+        )),
+        Err(e) => {
+            tracing::error!(error = %e, "speed test client unavailable");
+            None
+        }
+    };
     let handlers = Arc::new(Handlers::new(
-        {
-            let mut engine = DiscoveryEngine::new(store);
-            engine.start_baseline();
-            engine
-        },
+        engine.clone(),
         events.clone(),
+        lease.clone(),
+        speed.clone(),
+        settings.clone(),
     ));
-    let engine = handlers.engine();
 
     let listener = bind(PIPE_NAME, vec![allowed_sid])?;
     let mut ipc = tokio::spawn(listener.run(handlers.clone(), shutdown.clone()));
@@ -44,6 +65,32 @@ pub async fn run(
 
     let (scanner, mut partials) = Scanner::start().await?;
     let scanner = Arc::new(scanner);
+    let targets = {
+        let (scanner, settings) = (scanner.clone(), settings.clone());
+        move || {
+            let custom = settings
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .probe_host
+                .clone();
+            ProbeTargets::from_network(&scanner.gateways(), &scanner.dns_servers(), custom)
+        }
+    };
+    let mut background = vec![tokio::spawn(metrics::run(
+        engine.clone(),
+        events.clone(),
+        lease,
+        targets,
+        shutdown.clone(),
+    ))];
+    if let Some(speed) = speed {
+        background.push(tokio::spawn(speed::run_schedule(
+            speed,
+            settings,
+            engine.clone(),
+            shutdown.clone(),
+        )));
+    }
     // Sweeps run as their own task so partial reports and Stop are handled
     // while a sweep (up to ~50 s on a /22) is in flight.
     let (swept_tx, mut swept) = mpsc::channel::<ScanReport>(1);
@@ -80,6 +127,9 @@ pub async fn run(
         }
     };
     if let Some(t) = sweep_task {
+        t.abort();
+    }
+    for t in background {
         t.abort();
     }
     ipc.abort();

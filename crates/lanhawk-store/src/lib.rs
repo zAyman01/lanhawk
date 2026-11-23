@@ -10,6 +10,24 @@ use std::path::Path;
 
 pub use alerts::UNSHOWN_ALERTS_MAX;
 pub use presence::Interval;
+pub use rollups::{HOURLY_KEEP_MS, RAW_KEEP_MS};
+
+/// Stores a unit enum as its serde (snake_case) name.
+pub(crate) fn enum_to_sql<T: serde::Serialize>(v: &T) -> String {
+    match serde_json::to_value(v) {
+        Ok(serde_json::Value::String(s)) => s,
+        other => unreachable!("not a unit enum: {other:?}"),
+    }
+}
+
+pub(crate) fn enum_from_sql<T: serde::de::DeserializeOwned>(
+    col: usize,
+    s: String,
+) -> rusqlite::Result<T> {
+    serde_json::from_value(serde_json::Value::String(s)).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(col, rusqlite::types::Type::Text, Box::new(e))
+    })
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -56,3 +74,7 @@ impl Store {
 mod alerts;
 mod mutations;
 mod registry;
+mod rollups;
+mod samples;
+mod settings;
+mod speedtests;

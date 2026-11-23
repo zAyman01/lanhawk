@@ -105,7 +105,10 @@ impl DeviceCache {
                 None
             }
             Event::Alert(a) => Some((a.clone(), map.get(&a.device).cloned())),
-            Event::DeviceLost { .. } => None,
+            Event::DeviceLost { .. }
+            | Event::Sample(_)
+            | Event::SpeedTestProgress(_)
+            | Event::SpeedTestDone(_) => None,
         }
     }
 }

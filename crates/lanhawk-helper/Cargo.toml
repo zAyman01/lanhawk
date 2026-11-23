@@ -12,12 +12,14 @@ workspace = true
 
 [dependencies]
 lanhawk-core = { version = "0.1.0", path = "../lanhawk-core" }
+lanhawk-metrics = { version = "0.1.0", path = "../lanhawk-metrics" }
 lanhawk-ipc = { version = "0.1.0", path = "../lanhawk-ipc" }
 lanhawk-scan = { version = "0.1.0", path = "../lanhawk-scan" }
 lanhawk-store = { version = "0.1.0", path = "../lanhawk-store" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tokio = { version = "1.54.1", features = ["full"] }
+tokio-util = "0.7.18"
 tracing = "0.1.44"
 tracing-appender = "0.2.5"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

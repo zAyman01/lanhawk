@@ -22,6 +22,8 @@ pub struct IfInfo {
     pub mac: Option<Mac>,
     pub ipv4: Vec<Ipv4Net>,
     pub gateway: Option<Ipv4Addr>,
+    /// IPv4 DNS servers, in adapter order.
+    pub dns: Vec<Ipv4Addr>,
     pub name: String,
 }
 
@@ -47,6 +49,17 @@ pub fn sweep_targets(net: Ipv4Net) -> Vec<Ipv4Addr> {
     let base = u32::from(net.addr) & mask;
     let broadcast = base | !mask;
     ((base + 1)..broadcast).map(Ipv4Addr::from).collect()
+}
+
+/// DNS servers of the given interfaces, in order, without repeats.
+pub fn dns_servers(selected: &[&IfInfo]) -> Vec<Ipv4Addr> {
+    let mut out: Vec<Ipv4Addr> = Vec::new();
+    for d in selected.iter().flat_map(|i| &i.dns) {
+        if !out.contains(d) {
+            out.push(*d);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -93,8 +106,23 @@ mod tests {
             mac: None,
             ipv4: vec![net("192.168.1.5", 24)],
             gateway: gw.then(|| "192.168.1.1".parse().unwrap()),
+            dns: vec![],
             name: name.into(),
         }
+    }
+
+    #[test]
+    fn dns_servers_in_order_deduplicated() {
+        let mut a = iface("eth", 6, true, true);
+        a.dns = vec!["192.168.1.1".parse().unwrap(), "1.1.1.1".parse().unwrap()];
+        let mut b = iface("wifi", 71, true, true);
+        b.dns = vec!["1.1.1.1".parse().unwrap(), "9.9.9.9".parse().unwrap()];
+        let got = dns_servers(&[&a, &b]);
+        let want: Vec<Ipv4Addr> = ["192.168.1.1", "1.1.1.1", "9.9.9.9"]
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert_eq!(got, want);
     }
 
     #[test]

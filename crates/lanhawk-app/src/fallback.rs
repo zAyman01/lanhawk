@@ -1,8 +1,8 @@
 //! Fallback live mode: when the helper is unreachable the app scans by itself
 //! into memory. Nothing is saved, so edits are refused.
 
-use lanhawk_core::Event;
 use lanhawk_core::registry::MemoryRegistry;
+use lanhawk_core::{Event, Settings};
 use lanhawk_ipc::{Command, Reply};
 use lanhawk_scan::{DiscoveryEngine, ScanReport};
 use std::net::IpAddr;
@@ -47,10 +47,20 @@ impl Fallback {
             Command::DevicePresence { .. } => Reply::Presence(vec![]),
             Command::UnshownAlerts => Reply::Alerts(vec![]),
             Command::MarkAlertsShown { .. } | Command::Subscribe => Reply::Ok,
+            // Fallback samples are live only (pushed as events), never stored.
+            Command::SamplesRange { .. } => Reply::Samples(vec![]),
+            Command::SampleRollups { .. } => Reply::Rollups(vec![]),
+            Command::SpeedTests { .. } => Reply::SpeedTests(vec![]),
+            Command::GetSettings => Reply::Settings(Settings::default()),
+            // The fallback prober reads the app's own live flag.
+            Command::SetLiveMode { .. } => Reply::Ok,
             Command::SetLabel { .. }
             | Command::SetPinned { .. }
             | Command::SetTrusted { .. }
-            | Command::MergeDevices { .. } => return Err(NEEDS_SERVICE.to_owned()),
+            | Command::MergeDevices { .. }
+            | Command::StartSpeedTest
+            | Command::CancelSpeedTest
+            | Command::SetSettings(_) => return Err(NEEDS_SERVICE.to_owned()),
         })
     }
 }
@@ -87,6 +97,45 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].mac.to_string(), "da:00:00:00:00:07");
         assert!(list[0].online);
+    }
+
+    #[test]
+    fn fallback_metrics_commands() {
+        let f = Fallback::new();
+        let (from, to) = (Timestamp(0), Timestamp(60_000));
+        assert_eq!(
+            f.handle(Command::SamplesRange { from, to }),
+            Ok(Reply::Samples(vec![]))
+        );
+        assert_eq!(
+            f.handle(Command::SampleRollups {
+                bucket: RollupBucket::Hour,
+                from,
+                to
+            }),
+            Ok(Reply::Rollups(vec![]))
+        );
+        assert_eq!(
+            f.handle(Command::SpeedTests { limit: 10 }),
+            Ok(Reply::SpeedTests(vec![]))
+        );
+        assert_eq!(
+            f.handle(Command::GetSettings),
+            Ok(Reply::Settings(Settings::default()))
+        );
+        assert_eq!(f.handle(Command::SetLiveMode { on: true }), Ok(Reply::Ok));
+    }
+
+    #[test]
+    fn fallback_speed_and_settings_refused() {
+        let f = Fallback::new();
+        for cmd in [
+            Command::StartSpeedTest,
+            Command::CancelSpeedTest,
+            Command::SetSettings(Settings::default()),
+        ] {
+            assert_eq!(f.handle(cmd), Err(NEEDS_SERVICE.to_owned()));
+        }
     }
 
     #[test]
