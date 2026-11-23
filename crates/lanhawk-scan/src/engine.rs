@@ -1,9 +1,11 @@
 //! Turns scan reports into device events and alerts.
 
 use crate::ScanReport;
+use crate::{oui, typeguess};
 use lanhawk_core::registry::DeviceRegistry;
-use lanhawk_core::{AlertKind, DeviceId, DeviceType, Event};
+use lanhawk_core::{AlertKind, DeviceId, Event, Observation};
 use std::collections::HashSet;
+use std::net::IpAddr;
 
 /// An untrusted device alerts at most once per this period (FR-5).
 const ALERT_COOLDOWN_MS: i64 = 3_600_000;
@@ -11,11 +13,15 @@ const ALERT_COOLDOWN_MS: i64 = 3_600_000;
 #[derive(Debug)]
 pub struct DiscoveryEngine<R: DeviceRegistry> {
     registry: R,
+    gateways: Vec<IpAddr>,
 }
 
 impl<R: DeviceRegistry> DiscoveryEngine<R> {
     pub fn new(registry: R) -> Self {
-        DiscoveryEngine { registry }
+        DiscoveryEngine {
+            registry,
+            gateways: Vec::new(),
+        }
     }
 
     pub fn registry(&self) -> &R {
@@ -26,12 +32,29 @@ impl<R: DeviceRegistry> DiscoveryEngine<R> {
         &mut self.registry
     }
 
+    /// Gateway addresses; devices at these are typed as routers.
+    pub fn set_gateways(&mut self, gateways: Vec<IpAddr>) {
+        self.gateways = gateways;
+    }
+
     pub fn apply(&mut self, report: &ScanReport) -> Result<Vec<Event>, R::Error> {
         let mut events = Vec::new();
         let mut seen: HashSet<DeviceId> = HashSet::new();
         for obs in &report.observations {
-            let device_type = obs.type_hint.unwrap_or(DeviceType::Unknown);
-            let out = self.registry.observe(obs, device_type, report.at)?;
+            let obs = Observation {
+                vendor: obs
+                    .vendor
+                    .clone()
+                    .or_else(|| oui::vendor(&obs.mac).map(str::to_owned)),
+                ..obs.clone()
+            };
+            let device_type = typeguess::guess_type(
+                obs.vendor.as_deref(),
+                obs.hostname.as_deref(),
+                obs.type_hint,
+                self.gateways.contains(&obs.ip),
+            );
+            let out = self.registry.observe(&obs, device_type, report.at)?;
             let d = out.device;
             seen.insert(d.id);
             if out.is_new {
@@ -113,6 +136,18 @@ mod tests {
     }
 
     const A: &str = "00:11:22:33:44:55";
+
+    #[test]
+    fn engine_fills_vendor_and_marks_gateway_router() {
+        let mut e = DiscoveryEngine::new(MemoryRegistry::default());
+        e.set_gateways(vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20))]);
+        let ev = e.apply(&sweep(0, &["00:00:0c:12:34:56"])).unwrap();
+        let Event::NewDevice(d) = &ev[0] else {
+            panic!("{ev:?}")
+        };
+        assert!(d.vendor.as_deref().unwrap().contains("Cisco"));
+        assert_eq!(d.device_type, DeviceType::Router);
+    }
 
     #[test]
     fn new_device_emits_new_and_one_alert() {
