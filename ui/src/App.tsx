@@ -1,0 +1,42 @@
+import { useState } from "react";
+import { AnimatePresence, MotionConfig, motion } from "framer-motion";
+import { pages, type PageId } from "./pages";
+import { NavRail } from "./components/NavRail";
+import { StatusBar } from "./components/StatusBar";
+import { pageTransition } from "./motion";
+
+export function App() {
+  const [active, setActive] = useState<PageId>("overview");
+  const page = pages.find((p) => p.id === active) ?? pages[0]!;
+
+  return (
+    // reducedMotion="user" honours prefers-reduced-motion everywhere.
+    <MotionConfig reducedMotion="user" transition={pageTransition}>
+      <div className="flex h-full">
+        <NavRail active={active} onSelect={setActive} />
+        <div className="flex min-w-0 flex-1 flex-col">
+          <StatusBar />
+          <main className="relative flex-1 overflow-auto p-8">
+            <AnimatePresence mode="wait">
+              <motion.section
+                key={page.id}
+                initial={{ opacity: 0, y: 8 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -8 }}
+                aria-labelledby="page-title"
+              >
+                <h1 id="page-title" className="text-2xl font-semibold tracking-tight">
+                  {page.label}
+                </h1>
+                <p className="mt-1 text-muted">{page.blurb}</p>
+                <div className="mt-8 grid place-items-center rounded-card border border-dashed border-line bg-surface p-16 text-muted">
+                  Coming in a later milestone.
+                </div>
+              </motion.section>
+            </AnimatePresence>
+          </main>
+        </div>
+      </div>
+    </MotionConfig>
+  );
+}

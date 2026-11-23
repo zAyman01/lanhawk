@@ -1,0 +1,13 @@
+# Secrets
+.env
+
+# Rust
+target/
+
+# Node
+node_modules/
+dist/
+
+# Tauri generated schemas
+crates/lanhawk-app/gen/
+*.tsbuildinfo

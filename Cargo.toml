@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+lanhawk-core = { path = "crates/lanhawk-core" }
+lanhawk-scan = { path = "crates/lanhawk-scan" }
+lanhawk-metrics = { path = "crates/lanhawk-metrics" }
+lanhawk-wifi = { path = "crates/lanhawk-wifi" }
+lanhawk-usage = { path = "crates/lanhawk-usage" }
+lanhawk-router = { path = "crates/lanhawk-router" }
+lanhawk-store = { path = "crates/lanhawk-store" }
+lanhawk-ipc = { path = "crates/lanhawk-ipc" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

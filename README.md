@@ -1,0 +1,67 @@
+# Lanhawk
+
+*Lanhawk*: a hawk watching over your LAN. A Rust desktop app for Windows 11 that sees everything on your network, measures it, and helps you manage and optimize it, with an AI agent that proposes configuration changes for you to approve.
+
+Status: M0 scaffold done (workspace, Tauri shell with nav, CI). Next: M1.
+
+- Requirements: [docs/requirements.md](docs/requirements.md)
+- v0.1 spec: [docs/spec-v0.1.md](docs/spec-v0.1.md)
+
+## Vision
+
+One beautiful window that answers: who is on my network, what are they using, how fast is it, what is wrong, and what could fix it.
+
+## Feature areas
+
+1. **Discovery**: all devices on your network (ARP sweep, mDNS, SSDP, NetBIOS, MAC vendor lookup) and nearby Wi-Fi networks. Live device list with names, IPs, vendors, online/offline history, trust and alerts.
+2. **Metrics**: latency, jitter, packet loss, DNS timing, gateway health, Wi-Fi signal, channel, and congestion.
+3. **Speed tests**: on demand and scheduled, with history and trend charts.
+4. **Usage**: per-app on this PC (Windows ETW) and per-device on the LAN where the router supports it (OpenWrt in v0.1, more brands later), by hour and day.
+5. **AI** (v0.2+):
+   - **RAG**: ask questions over your own history, logs, and imported router docs ("why was Wi-Fi slow last Tuesday?").
+   - **Agent** (Pro, v0.3): diagnoses problems and proposes config changes (DNS, channel, QoS, DHCP reservations). Every change is shown as a diff, needs your approval, is snapshotted, and can be rolled back. It never acts on its own.
+6. **GUI**: the headline quality bar. Animated live graphs, smooth transitions, radial device map, dark/light themes, 60 fps.
+
+## Stack
+
+| Layer | Choice |
+|---|---|
+| Shell | Tauri v2 (system WebView2) |
+| UI | React + TypeScript, Vite, Tailwind, Framer Motion, uPlot |
+| Core | Rust workspace of domain crates, tokio |
+| Background | `lanhawk-helper` Windows service: collects 24/7, owns the database |
+| Storage | SQLite (`rusqlite`); `sqlite-vec` for embeddings from v0.2 |
+| Network | Win32 IP Helper and Native WiFi APIs, `mdns-sd`, `ferrisetw` (ETW), `russh` (OpenWrt) |
+| AI | Pluggable: Ollama (local) or Gemini (cloud), from v0.2 |
+
+## Key decisions
+
+- **Router support is dynamic.** Lanhawk fingerprints the gateway, picks the best adapter, and shows only what that router supports. v0.1 adapters: OpenWrt, SNMP, UPnP IGD, passive.
+- **Plug and play.** One installer sets up the app and a background service. The service keeps recording while the app is closed; the user never manages it. Single UAC prompt at install, silent updates after that.
+- **No packet capture.** No Npcap, no traffic interception.
+- **Local and private.** All data stays on the PC. No telemetry.
+- **AI is pluggable via `.env`.** `LANHAWK_AI_PROVIDER=ollama|gemini`, plus `GEMINI_API_KEY`, `GEMINI_MODEL`, `OLLAMA_HOST`, `OLLAMA_MODEL`. `.env` is gitignored; see `.env.example`. Embeddings follow the provider.
+- **Open-source core, paid Pro.** Core licensed MIT OR Apache-2.0. Pro is the AI agent, in separate crates.
+- **Windows 11 first.** OS-specific code sits behind traits so ports stay possible.
+
+## Development
+
+Needs Rust (stable, MSVC), Node 24 and pnpm 11.
+
+```powershell
+pnpm install
+pnpm dev                 # runs the Vite dev server and the Tauri app
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo deny check
+```
+
+Layout: `crates/` holds the Rust workspace (`lanhawk-app` is the Tauri app, `lanhawk-helper` the service, the rest are domain crates); `ui/` holds the React frontend.
+
+## Next steps
+
+1. M1: helper + discovery + live device list (see the spec, section 8).
+
+## License
+
+The core is licensed under either of MIT or Apache-2.0, at your option. Pro crates are licensed separately.
