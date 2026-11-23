@@ -39,4 +39,24 @@ export const typeLabel: Record<string, string> = {
   unknown: "Unknown",
 };
 
-export { DAY, HOUR };
+/** "12 ms", "0.8 ms", "—". */
+export function ms(n: number | null): string {
+  if (n === null || !Number.isFinite(n)) return "—";
+  return n < 10 ? `${n.toFixed(1)} ms` : `${Math.round(n)} ms`;
+}
+
+/** Fraction 0..1 as "0%", "2.5%", "100%"; "—" when unknown. */
+export function pct(f: number | null): string {
+  if (f === null || !Number.isFinite(f)) return "—";
+  const p = f * 100;
+  return p === 0 || p >= 10 ? `${Math.round(p)}%` : `${p.toFixed(1)}%`;
+}
+
+/** Bits per second: "940 Mbps", "12.4 Mbps", "850 kbps". */
+export function bps(n: number): string {
+  if (n >= 1e9) return `${(n / 1e9).toFixed(n >= 1e10 ? 0 : 2)} Gbps`;
+  if (n >= 1e6) return n >= 1e8 ? `${Math.round(n / 1e6)} Mbps` : `${(n / 1e6).toFixed(1)} Mbps`;
+  return `${Math.round(n / 1e3)} kbps`;
+}
+
+export { DAY, HOUR, MINUTE };

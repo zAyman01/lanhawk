@@ -46,6 +46,9 @@ export function applyEvent(map: Map<number, Device>, e: LanEvent): boolean {
     case "devices_merged":
       return map.delete(e.data.from);
     case "alert":
+    case "sample":
+    case "speed_test_progress":
+    case "speed_test_done":
       return false;
   }
 }
