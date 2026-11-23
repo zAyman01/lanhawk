@@ -12,6 +12,13 @@ workspace = true
 
 [dependencies]
 lanhawk-core = { version = "0.1.0", path = "../lanhawk-core" }
+tracing = "0.1.44"
 
 [dev-dependencies]
 proptest = "1.12.0"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }
+
+[target."cfg(windows)".dependencies]
+mdns-sd = "0.22.0"
+tokio = { version = "1.54.1", features = ["net", "rt", "sync", "time", "macros"] }
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }

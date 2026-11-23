@@ -49,7 +49,7 @@ pub fn parse_nbstat(resp: &[u8], txid: u16) -> Option<NbstatInfo> {
     let table = rdata.get(1..1 + count * ENTRY_LEN)?;
 
     let mut info = NbstatInfo::default();
-    for entry in table.chunks_exact(ENTRY_LEN) {
+    for entry in table.as_chunks::<ENTRY_LEN>().0 {
         let suffix = entry[15];
         let flags = u16::from_be_bytes([entry[16], entry[17]]);
         if suffix != 0x00 {

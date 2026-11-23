@@ -10,3 +10,6 @@ pub mod typeguess;
 
 pub use engine::DiscoveryEngine;
 pub use report::ScanReport;
+
+#[cfg(windows)]
+pub mod win;

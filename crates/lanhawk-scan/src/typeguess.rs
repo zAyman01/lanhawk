@@ -49,6 +49,21 @@ pub fn guess_type(
     DeviceType::Unknown
 }
 
+/// Device type implied by an advertised mDNS service type.
+pub fn mdns_hint(service_type: &str) -> Option<DeviceType> {
+    let ty = service_type
+        .trim_end_matches('.')
+        .trim_end_matches(".local");
+    Some(match ty {
+        "_googlecast._tcp" | "_airplay._tcp" => DeviceType::Tv,
+        "_ipp._tcp" | "_printer._tcp" => DeviceType::Printer,
+        "_companion-link._tcp" => DeviceType::Phone,
+        "_hap._tcp" => DeviceType::Iot,
+        "_spotify-connect._tcp" => DeviceType::Speaker,
+        _ => return None,
+    })
+}
+
 /// HP printers announce themselves as `HP` plus six hex digits.
 fn is_hp_printer_name(host: &str) -> bool {
     host.len() == 8 && host.starts_with("hp") && host[2..].bytes().all(|b| b.is_ascii_hexdigit())
@@ -118,6 +133,18 @@ mod tests {
             guess_type(Some("Shelly Group"), Some("shellyplug"), None, false),
             Iot
         );
+    }
+
+    #[test]
+    fn mdns_service_hints() {
+        assert_eq!(mdns_hint("_googlecast._tcp.local."), Some(Tv));
+        assert_eq!(mdns_hint("_airplay._tcp.local."), Some(Tv));
+        assert_eq!(mdns_hint("_ipp._tcp.local."), Some(Printer));
+        assert_eq!(mdns_hint("_printer._tcp.local."), Some(Printer));
+        assert_eq!(mdns_hint("_companion-link._tcp.local."), Some(Phone));
+        assert_eq!(mdns_hint("_hap._tcp.local."), Some(Iot));
+        assert_eq!(mdns_hint("_spotify-connect._tcp.local."), Some(Speaker));
+        assert_eq!(mdns_hint("_http._tcp.local."), None);
     }
 
     #[test]
