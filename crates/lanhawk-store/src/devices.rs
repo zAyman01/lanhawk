@@ -381,7 +381,7 @@ mod tests {
         let path = dir.path().join("t.db");
         drop(Store::open(&path).unwrap());
         let s = Store::open(&path).unwrap();
-        assert_eq!(s.schema_version().unwrap(), 1);
+        assert_eq!(s.schema_version().unwrap(), 2);
     }
 
     #[test]
