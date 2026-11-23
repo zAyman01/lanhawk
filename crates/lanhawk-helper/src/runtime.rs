@@ -1,0 +1,85 @@
+//! The helper's main loop: store, discovery, IPC server.
+
+use crate::handlers::{Handlers, SharedEngine};
+use lanhawk_core::Event;
+use lanhawk_ipc::win::{PIPE_NAME, bind};
+use lanhawk_scan::win::Scanner;
+use lanhawk_scan::{DiscoveryEngine, ScanReport};
+use lanhawk_store::Store;
+use std::io;
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{broadcast, watch};
+
+/// Active sweep cadence (spec 4.1).
+const SCAN_INTERVAL: Duration = Duration::from_secs(60);
+const EVENT_BUFFER: usize = 1024;
+
+pub async fn run(
+    data_dir: PathBuf,
+    allowed_sid: String,
+    mut shutdown: watch::Receiver<bool>,
+) -> io::Result<()> {
+    std::fs::create_dir_all(&data_dir)?;
+    let db = data_dir.join("lanhawk.db");
+    let store = Store::open(&db).map_err(io::Error::other)?;
+    tracing::info!(db = %db.display(), "store open");
+
+    let (events, _) = broadcast::channel(EVENT_BUFFER);
+    let handlers = Arc::new(Handlers::new(DiscoveryEngine::new(store), events.clone()));
+    let engine = handlers.engine();
+
+    let listener = bind(PIPE_NAME, vec![allowed_sid])?;
+    let ipc = tokio::spawn(listener.run(handlers.clone(), shutdown.clone()));
+    tracing::info!(pipe = PIPE_NAME, "ipc listening");
+
+    let (scanner, mut partials) = Scanner::start().await?;
+    let mut tick = tokio::time::interval(SCAN_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {
+                let report = scanner.sweep().await;
+                tracing::debug!(found = report.observations.len(), "sweep done");
+                apply(&engine, &events, report, scanner.gateways()).await;
+            }
+            Some(report) = partials.recv() => {
+                apply(&engine, &events, report, scanner.gateways()).await;
+            }
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break;
+                }
+            }
+        }
+    }
+    ipc.abort();
+    tracing::info!("helper stopped");
+    Ok(())
+}
+
+async fn apply(
+    engine: &SharedEngine,
+    events: &broadcast::Sender<Event>,
+    report: ScanReport,
+    gateways: Vec<IpAddr>,
+) {
+    let engine = engine.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let mut eng = engine.lock().unwrap_or_else(|p| p.into_inner());
+        eng.set_gateways(gateways);
+        eng.apply(&report)
+    })
+    .await;
+    match result {
+        Ok(Ok(evs)) => {
+            for e in evs {
+                let _ = events.send(e);
+            }
+        }
+        Ok(Err(e)) => tracing::error!(error = %e, "applying scan report failed"),
+        Err(e) => tracing::error!(error = %e, "scan apply task panicked"),
+    }
+}
