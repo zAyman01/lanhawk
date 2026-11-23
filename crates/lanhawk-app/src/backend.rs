@@ -229,55 +229,73 @@ impl AppBackend {
             }
             None => (None, None),
         };
-        let mut prober = Prober::default();
-        let mut schedule = ProbeSchedule::default();
-        let mut probe = interval(PROBE_TICK);
-        probe.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut sweep = interval(SWEEP_EVERY);
         sweep.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut retry = interval_at(Instant::now() + RETRY_EVERY, RETRY_EVERY);
         retry.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                _ = sweep.tick(), if sc.is_some() => {
-                    let sc = sc.expect("guarded");
-                    let report = sc.sweep().await;
-                    self.emit_local(app, &report, sc).await;
-                }
-                _ = probe.tick(), if sc.is_some() => {
-                    let sc = sc.expect("guarded");
-                    let now = Instant::now();
-                    let due = schedule.due(now, self.is_live());
-                    // No custom host here: it is a helper setting.
-                    let t = ProbeTargets::from_network(&sc.gateways(), &sc.dns_servers(), None);
-                    let at = Timestamp::now();
-                    let mut samples = vec![];
-                    if due.ping {
-                        samples.extend(prober.ping_round(&t, at).await);
-                    }
-                    if due.dns {
-                        samples.extend(prober.dns_round(&t, at).await);
-                    }
-                    for s in samples {
-                        let _ = app.emit(EVENT, &Event::Sample(s));
-                    }
-                }
-                Some(report) = next_partial(partials.as_deref_mut()) => {
-                    if let Some(sc) = sc {
+        let scan_and_retry = async {
+            loop {
+                tokio::select! {
+                    _ = sweep.tick(), if sc.is_some() => {
+                        let sc = sc.expect("guarded");
+                        let report = sc.sweep().await;
                         self.emit_local(app, &report, sc).await;
                     }
-                }
-                _ = retry.tick() => match PipeClient::connect(PIPE_NAME, APP_VERSION).await {
-                    Ok(c) => return Some(c),
-                    Err(e) => {
-                        let now = reason_of(e);
-                        if now != reason {
-                            reason = now;
-                            let _ = app.emit(HELPER_STATE, HelperState::Fallback { reason: reason.clone() });
-                            self.lock().0 = HelperState::Fallback { reason: reason.clone() };
+                    Some(report) = next_partial(partials.as_deref_mut()) => {
+                        if let Some(sc) = sc {
+                            self.emit_local(app, &report, sc).await;
                         }
                     }
-                },
+                    _ = retry.tick() => match PipeClient::connect(PIPE_NAME, APP_VERSION).await {
+                        Ok(c) => return Some(c),
+                        Err(e) => {
+                            let now = reason_of(e);
+                            if now != reason {
+                                reason = now;
+                                let _ = app.emit(HELPER_STATE, HelperState::Fallback { reason: reason.clone() });
+                                self.lock().0 = HelperState::Fallback { reason: reason.clone() };
+                            }
+                        }
+                    },
+                }
+            }
+        };
+        // Probing runs beside the loop above, so a sweep (seconds long)
+        // never stalls the 1 s live graph.
+        tokio::select! {
+            client = scan_and_retry => client,
+            never = self.fallback_probes(app, sc) => match never {},
+        }
+    }
+
+    /// In-process probes on the live-mode cadence, pushed as sample events.
+    async fn fallback_probes(
+        &self,
+        app: &AppHandle,
+        sc: Option<&Scanner>,
+    ) -> std::convert::Infallible {
+        let Some(sc) = sc else {
+            return std::future::pending().await;
+        };
+        let mut prober = Prober::default();
+        let mut schedule = ProbeSchedule::default();
+        let mut tick = interval(PROBE_TICK);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            let due = schedule.due(Instant::now(), self.is_live());
+            // No custom host here: it is a helper setting.
+            let t = ProbeTargets::from_network(&sc.gateways(), &sc.dns_servers(), None);
+            let at = Timestamp::now();
+            let mut samples = vec![];
+            if due.ping {
+                samples.extend(prober.ping_round(&t, at).await);
+            }
+            if due.dns {
+                samples.extend(prober.dns_round(&t, at).await);
+            }
+            for s in samples {
+                let _ = app.emit(EVENT, &Event::Sample(s));
             }
         }
     }
