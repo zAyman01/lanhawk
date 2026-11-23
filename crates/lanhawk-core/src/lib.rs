@@ -3,10 +3,22 @@
 pub mod device;
 pub mod event;
 pub mod mac;
+pub mod metrics;
 pub mod registry;
+pub mod settings;
+pub mod speed;
 pub mod time;
 
 pub use device::{Device, DeviceId, DeviceType, Observation, ObservationSource, ObserveOutcome};
 pub use event::{Alert, AlertKind, Event};
 pub use mac::Mac;
+pub use metrics::{
+    PUBLIC_TARGETS, ROLLUPS_REPLY_MAX, RollupBucket, SAMPLES_REPLY_MAX, Sample, SampleKind,
+    SampleRollup, TARGET_GATEWAY, TARGET_SYSTEM_DNS,
+};
+pub use settings::{PROBE_HOST_MAX, SPEEDTEST_INTERVALS, Settings};
+pub use speed::{
+    Grade, SpeedPhase, SpeedTest, SpeedTestOutcome, SpeedTestProgress, SpeedTrigger,
+    bufferbloat_grade,
+};
 pub use time::Timestamp;
