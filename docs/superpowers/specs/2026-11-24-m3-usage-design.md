@@ -71,8 +71,8 @@ Show how much network traffic each app on this PC uses, by hour and by day, as a
 apps(id INTEGER PRIMARY KEY, key TEXT UNIQUE NOT NULL, name TEXT NOT NULL, path TEXT)
 usage_hourly(hour INTEGER NOT NULL, app_id INTEGER NOT NULL, bytes_in INTEGER NOT NULL, bytes_out INTEGER NOT NULL,
              PRIMARY KEY (hour, app_id))   -- hour = start of the LOCAL clock hour, as Unix ms
-usage_daily(day TEXT NOT NULL, app_id INTEGER NOT NULL, bytes_in INTEGER NOT NULL, bytes_out INTEGER NOT NULL,
-            PRIMARY KEY (day, app_id))     -- day = local date 'YYYY-MM-DD'
+usage_daily(day INTEGER NOT NULL, app_id INTEGER NOT NULL, bytes_in INTEGER NOT NULL, bytes_out INTEGER NOT NULL,
+            PRIMARY KEY (day, app_id))     -- day = local midnight, as Unix ms (plan decision; was 'YYYY-MM-DD')
 ```
 
 - Every 10 s the helper swaps out the accumulated per-app counts and, in one transaction, upserts them (add, not replace) into the current local-hour row and the current local-date row. Writing both directly means no rollup job for usage.
