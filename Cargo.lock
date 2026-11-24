@@ -2188,6 +2188,7 @@ dependencies = [
  "lanhawk-metrics",
  "lanhawk-scan",
  "lanhawk-wifi",
+ "png",
  "serde",
  "tauri",
  "tauri-build",

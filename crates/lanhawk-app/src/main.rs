@@ -8,6 +8,7 @@ mod alerts;
 mod backend;
 mod commands;
 mod fallback;
+mod icon;
 mod tray;
 mod wifi;
 
@@ -73,6 +74,10 @@ fn main() {
             commands::set_settings,
             commands::wifi_snapshot,
             commands::open_location_settings,
+            commands::usage_summary,
+            commands::usage_series,
+            commands::usage_app,
+            commands::app_icon,
         ])
         .run(tauri::generate_context!())
         .expect("failed to run Lanhawk");
