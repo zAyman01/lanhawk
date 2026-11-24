@@ -84,7 +84,7 @@ usage_daily(day TEXT NOT NULL, app_id INTEGER NOT NULL, bytes_in INTEGER NOT NUL
 
 ### IPC v3 (`lanhawk-ipc`, `lanhawk-core`)
 
-- `UsageSummary { days: 1 | 7 | 30 }` → `{ collecting: bool, apps: Vec<AppUsage> }`, `AppUsage { app_id, name, path, bytes_in, bytes_out }`, sorted by total, at most 500 apps. `days: 1` = today's local date; 7/30 = the last N local dates including today.
+- `UsageSummary { days: 1 | 7 | 30 }` → `{ collecting: bool, apps: Vec<AppUsage> }`, `AppUsage { app_id, name, path, bytes_in, bytes_out }`, sorted by total, at most 500 apps. `days: 1` = today's local date (local midnight to now); 7/30 = the last N local dates including today.
 - `UsageSeries { days }` → time buckets (hourly for 1 and 7 days from `usage_hourly`, daily for 30 days from `usage_daily`) for the top 8 apps plus one `Other` series. Drives the stacked area chart.
 - `UsageApp { app_id, days }` → that app's hourly buckets (daily for 30 days). Drives the drill-down.
 - `collecting` is false while the ETW session is down, so the UI can say so instead of showing an empty list as "no usage".
