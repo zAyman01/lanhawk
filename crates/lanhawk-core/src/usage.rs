@@ -100,6 +100,9 @@ pub struct UsageSeries {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageTick {
     pub at: Timestamp,
+    /// Whether the collector is running now; a tick with no bytes reports a
+    /// change of this alone.
+    pub collecting: bool,
     pub apps: Vec<AppUsage>,
     pub other: ByteCounts,
 }

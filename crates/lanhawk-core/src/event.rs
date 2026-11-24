@@ -84,13 +84,14 @@ mod usage_tests {
     fn usage_tick_json_shape() {
         let v = serde_json::to_value(Event::UsageTick(UsageTick {
             at: Timestamp(9),
+            collecting: true,
             apps: vec![],
             other: ByteCounts::default(),
         }))
         .unwrap();
         assert_eq!(
             v,
-            serde_json::json!({"type":"usage_tick","data":{"at":9,"apps":[],"other":{"bytes_in":0,"bytes_out":0}}})
+            serde_json::json!({"type":"usage_tick","data":{"at":9,"collecting":true,"apps":[],"other":{"bytes_in":0,"bytes_out":0}}})
         );
     }
 }

@@ -267,6 +267,7 @@ mod tests {
         assert!(len < crate::MAX_FRAME as usize, "points {len}");
         let tick = ServerMsg::Event(Event::UsageTick(UsageTick {
             at: Timestamp(i64::MAX),
+            collecting: true,
             apps: vec![app; USAGE_TICK_MAX],
             other: max,
         }));

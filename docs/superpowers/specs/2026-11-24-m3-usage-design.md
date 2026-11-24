@@ -88,7 +88,7 @@ usage_daily(day INTEGER NOT NULL, app_id INTEGER NOT NULL, bytes_in INTEGER NOT 
 - `UsageSeries { days }` → time buckets (hourly for 1 and 7 days from `usage_hourly`, daily for 30 days from `usage_daily`) for the top 8 apps plus one `Other` series. Drives the stacked area chart.
 - `UsageApp { app_id, days }` → that app's hourly buckets (daily for 30 days). Drives the drill-down.
 - `collecting` is false while the ETW session is down, so the UI can say so instead of showing an empty list as "no usage".
-- Event `UsageTick { at, apps: Vec<AppUsage> }`: the per-app deltas of each 10 s flush (only apps with traffic, capped at 200; the rest are summed into `Other`). The UI adds them to the open view.
+- Event `UsageTick { at, collecting, apps: Vec<AppUsage>, other }`: the per-app deltas of each 10 s flush (only apps with traffic, capped at 200; the rest are summed into `Other`). The UI adds them to the open view. When collection starts or stops (including a session that dies after starting), the helper sends a tick with no bytes, so the page's collecting state follows without a refetch.
 - Validation: `days ∈ {1, 7, 30}`; `app_id` must exist. Worst-case replies are tested to fit the 1 MiB frame.
 - Fallback mode: all three queries return empty with `collecting: false`; the UI shows the "needs helper" state.
 

@@ -81,6 +81,7 @@ export function applyTick(
   const sorted = [...apps.values()].sort((a, b) => total(b) - total(a) || a.name.localeCompare(b.name));
   const nextSummary: UsageSummary = {
     ...summary,
+    collecting: tick.collecting,
     apps: sorted,
     other: {
       bytes_in: summary.other.bytes_in + tick.other.bytes_in,
@@ -88,6 +89,8 @@ export function applyTick(
     },
   };
 
+  // A state-only tick must not add an empty bucket to the chart.
+  if (tick.apps.length === 0 && total(tick.other) === 0) return { summary: nextSummary, series };
   const start = bucketStart(series.bucket, tick.at);
   let starts = series.starts;
   let list: AppSeries[] = series.series.map((x) => ({ ...x, totals: [...x.totals] }));

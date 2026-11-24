@@ -224,6 +224,8 @@ export interface UsageSeries {
 
 export interface UsageTick {
   at: number;
+  /** Whether the helper is collecting now; a tick with no bytes reports a change of this alone. */
+  collecting: boolean;
   apps: AppUsage[];
   other: ByteCounts;
 }

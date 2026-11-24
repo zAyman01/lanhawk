@@ -60,6 +60,12 @@ impl Collector {
         out
     }
 
+    /// False once the ETW session has stopped; drain what is left, then
+    /// drop it and start a new one.
+    pub fn is_alive(&self) -> bool {
+        self.session.is_alive()
+    }
+
     /// Events delivered so far (diagnostics).
     pub fn events_handled(&self) -> usize {
         self.session.events_handled()

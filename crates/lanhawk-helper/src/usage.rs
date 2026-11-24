@@ -66,9 +66,20 @@ pub fn record_drain(
     }
     Ok(UsageTick {
         at: Timestamp(now.timestamp().as_millisecond()),
+        collecting: true,
         apps,
         other,
     })
+}
+
+/// A tick with no bytes, telling the app that collection started or stopped.
+pub fn state_tick(now: &jiff::ZonedDateTime, collecting: bool) -> UsageTick {
+    UsageTick {
+        at: Timestamp(now.timestamp().as_millisecond()),
+        collecting,
+        apps: Vec::new(),
+        other: ByteCounts::default(),
+    }
 }
 
 #[cfg(windows)]
@@ -76,7 +87,7 @@ pub use win::run;
 
 #[cfg(windows)]
 mod win {
-    use super::{UsageState, record_drain};
+    use super::{UsageState, record_drain, state_tick};
     use crate::handlers::SharedEngine;
     use lanhawk_core::{AppId, Event};
     use lanhawk_usage::win::Collector;
@@ -129,7 +140,18 @@ mod win {
         }
     }
 
-    /// Collects until `shutdown` turns true, then flushes once more.
+    /// Records the state and tells the app.
+    fn set_state(state: &UsageState, events: &broadcast::Sender<Event>, on: bool) {
+        state.set_collecting(on);
+        let _ = events.send(Event::UsageTick(state_tick(
+            &jiff::ZonedDateTime::now(),
+            on,
+        )));
+    }
+
+    /// Collects until `shutdown` turns true, then flushes once more. A
+    /// session that dies (stopped by another process, or its processing
+    /// thread ended) is dropped and retried like a failed start.
     pub async fn run(
         engine: SharedEngine,
         events: broadcast::Sender<Event>,
@@ -149,7 +171,7 @@ mod win {
                             Ok(Ok(c)) => {
                                 tracing::info!("usage collection started");
                                 collector = Some(Arc::new(c));
-                                state.set_collecting(true);
+                                set_state(&state, &events, true);
                             }
                             Ok(Err(e)) => {
                                 tracing::warn!(error = %e, "usage collection unavailable; retrying in 60 s");
@@ -163,6 +185,12 @@ mod win {
                     }
                     if let Some(c) = &collector {
                         flush(&engine, &events, c, &ids).await;
+                        if !c.is_alive() {
+                            tracing::warn!("usage session stopped; retrying in 60 s");
+                            collector = None;
+                            next_try = Instant::now() + RETRY_EVERY;
+                            set_state(&state, &events, false);
+                        }
                     }
                 }
                 _ = shutdown.changed() => {
@@ -221,6 +249,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(tick.at, Timestamp(now().timestamp().as_millisecond()));
+        assert!(tick.collecting);
         assert_eq!(tick.apps.len(), 2);
         assert_eq!(tick.apps[0].name, "b");
         assert_eq!(ids.len(), 2);
@@ -243,6 +272,15 @@ mod tests {
         let tick = record_drain(&mut store, &now(), drained, &mut HashMap::new()).unwrap();
         assert_eq!(tick.apps.len(), USAGE_TICK_MAX);
         assert_eq!(tick.other.bytes_in, 1 + 2 + 3 + 4 + 5);
+    }
+
+    #[test]
+    fn state_tick_carries_only_the_flag() {
+        let tick = state_tick(&now(), false);
+        assert!(!tick.collecting);
+        assert!(tick.apps.is_empty());
+        assert_eq!(tick.other, ByteCounts::default());
+        assert_eq!(tick.at, Timestamp(now().timestamp().as_millisecond()));
     }
 
     #[test]

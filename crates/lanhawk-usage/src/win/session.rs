@@ -10,6 +10,7 @@ use ferrisetw::trace::{TraceProperties, TraceTrait, UserTrace, stop_trace_by_nam
 use std::net::IpAddr;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 pub const SESSION_NAME: &str = "Lanhawk-Usage";
@@ -20,6 +21,9 @@ const KEYWORDS: u64 = 0x10 | 0x20;
 /// A running session; dropping it stops the session.
 pub struct Session {
     trace: UserTrace,
+    /// Runs `ProcessTrace`, which returns once the session is stopped by
+    /// anyone, so its end means no more events.
+    processor: JoinHandle<()>,
 }
 
 impl std::fmt::Debug for Session {
@@ -92,13 +96,26 @@ impl Session {
             flush_timer: Duration::from_secs(1),
             ..TraceProperties::default()
         };
-        let trace = UserTrace::new()
+        let (trace, handle) = UserTrace::new()
             .named(SESSION_NAME.to_owned())
             .set_trace_properties(props)
             .enable(provider)
-            .start_and_process()
+            .start()
             .map_err(|e| UsageError::Etw(format!("{e:?}")))?;
-        Ok(Session { trace })
+        let processor = std::thread::Builder::new()
+            .name("usage-etw".into())
+            .spawn(move || {
+                // Its error says only why processing ended; the helper sees
+                // the end through `is_alive` and logs it.
+                let _ = UserTrace::process_from_handle(handle);
+            })
+            .map_err(|e| UsageError::Os(e.to_string()))?;
+        Ok(Session { trace, processor })
+    }
+
+    /// False once the session has stopped delivering events.
+    pub fn is_alive(&self) -> bool {
+        !self.processor.is_finished()
     }
 
     /// Events delivered to the callback so far (diagnostics).

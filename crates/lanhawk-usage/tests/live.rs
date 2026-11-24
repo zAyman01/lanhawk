@@ -93,3 +93,17 @@ fn stale_session_replaced() {
     let (tx, _rx) = mpsc::channel();
     assert!(Session::start(tally, tx).is_ok());
 }
+
+#[test]
+#[ignore]
+fn stopped_session_is_detected() {
+    let c = lanhawk_usage::win::Collector::start().expect("collector starts (run elevated)");
+    assert!(c.is_alive());
+    // Another process stopping our session by name, as a second helper would.
+    ferrisetw::trace::stop_trace_by_name(lanhawk_usage::win::SESSION_NAME).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while c.is_alive() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(!c.is_alive(), "a stopped session reads as dead");
+}
