@@ -1,5 +1,6 @@
 //! Kernel-Network event classification and the per-PID byte tally.
 
+use crate::identity::AppIdentity;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
@@ -57,6 +58,23 @@ impl Tally {
     }
 }
 
+/// Names each PID's counts and sums them per app key.
+pub fn attribute(
+    counts: HashMap<u32, Counts>,
+    mut resolve: impl FnMut(u32) -> AppIdentity,
+) -> Vec<(AppIdentity, Counts)> {
+    let mut by_key: HashMap<String, (AppIdentity, Counts)> = HashMap::new();
+    for (pid, c) in counts {
+        let id = resolve(pid);
+        by_key
+            .entry(id.key.clone())
+            .or_insert_with(|| (id, Counts::default()))
+            .1
+            .add(c);
+    }
+    by_key.into_values().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,6 +120,51 @@ mod tests {
         );
         assert!(t.take().is_empty());
         assert!(!t.add(7, Direction::In, 1));
+    }
+
+    #[test]
+    fn drain_sums_by_key() {
+        let counts = HashMap::from([
+            (
+                1,
+                Counts {
+                    bytes_in: 1,
+                    bytes_out: 2,
+                },
+            ),
+            (
+                2,
+                Counts {
+                    bytes_in: 10,
+                    bytes_out: 20,
+                },
+            ),
+            (
+                3,
+                Counts {
+                    bytes_in: 5,
+                    bytes_out: 0,
+                },
+            ),
+        ]);
+        let mut out = attribute(counts, |pid| {
+            let name = if pid == 3 { "b" } else { "a" };
+            crate::AppIdentity {
+                key: name.into(),
+                name: name.into(),
+                path: None,
+            }
+        });
+        out.sort_by(|x, y| x.0.key.cmp(&y.0.key));
+        assert_eq!(out.len(), 2);
+        assert_eq!(
+            out[0].1,
+            Counts {
+                bytes_in: 11,
+                bytes_out: 22
+            }
+        );
+        assert_eq!(out[1].1.bytes_in, 5);
     }
 
     #[test]

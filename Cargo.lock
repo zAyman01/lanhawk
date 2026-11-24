@@ -2293,6 +2293,7 @@ dependencies = [
  "jiff 1.0.2",
  "lanhawk-core",
  "thiserror 2.0.21",
+ "windows 0.62.2",
 ]
 
 [[package]]

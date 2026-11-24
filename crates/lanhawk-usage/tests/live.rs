@@ -63,6 +63,29 @@ fn loopback_not_counted() {
 
 #[test]
 #[ignore]
+fn drain_names_this_process() {
+    let c = lanhawk_usage::win::Collector::start().expect("collector starts (run elevated)");
+    std::thread::sleep(Duration::from_secs(2));
+    let mut s = TcpStream::connect("1.1.1.1:80").unwrap();
+    s.write_all(b"GET / HTTP/1.1\r\nHost: one.one.one.one\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut body = Vec::new();
+    s.read_to_end(&mut body).unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    let exe = std::env::current_exe().unwrap();
+    let file = exe.file_name().unwrap().to_string_lossy().to_lowercase();
+    let drained = c.drain();
+    for (id, counts) in &drained {
+        println!("{} | {} | {counts:?}", id.name, id.key);
+    }
+    assert!(
+        drained.iter().any(|(id, _)| id.key.ends_with(&file)),
+        "no entry for {file}"
+    );
+}
+
+#[test]
+#[ignore]
 fn stale_session_replaced() {
     let (s, _) = start();
     std::mem::forget(s);
