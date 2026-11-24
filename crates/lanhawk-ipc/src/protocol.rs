@@ -1,13 +1,13 @@
 //! Messages exchanged on the pipe. Fixed, typed command set: no arbitrary execution.
 
 use lanhawk_core::{
-    Alert, Device, DeviceId, Event, RollupBucket, Sample, SampleRollup, Settings, SpeedTest,
-    Timestamp,
+    Alert, AppId, Device, DeviceId, Event, RollupBucket, Sample, SampleRollup, Settings, SpeedTest,
+    Timestamp, UsagePoint, UsageRange, UsageSeries, UsageSummary,
 };
 use serde::{Deserialize, Serialize};
 
 /// Bumped on any incompatible change. App and helper must match exactly.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
@@ -86,6 +86,18 @@ pub enum Command {
     },
     GetSettings,
     SetSettings(Settings),
+    UsageSummary {
+        range: UsageRange,
+    },
+    /// Stacked-chart data for the range's top apps.
+    UsageSeries {
+        range: UsageRange,
+    },
+    /// One app's buckets over the range.
+    UsageApp {
+        app: AppId,
+        range: UsageRange,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -101,6 +113,9 @@ pub enum Reply {
     SpeedTestStarted { run: u64 },
     SpeedTests(Vec<SpeedTest>),
     Settings(Settings),
+    UsageSummary(UsageSummary),
+    UsageSeries(UsageSeries),
+    UsagePoints(Vec<UsagePoint>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -184,6 +199,79 @@ mod tests {
         };
         let len = frame_len(Reply::Rollups(vec![r; ROLLUPS_REPLY_MAX]));
         assert!(len < crate::MAX_FRAME as usize, "{len}");
+    }
+
+    #[test]
+    fn usage_command_json_shape() {
+        use lanhawk_core::{AppId, UsageRange};
+        assert_eq!(
+            serde_json::to_value(Command::UsageApp {
+                app: AppId(3),
+                range: UsageRange::Month
+            })
+            .unwrap(),
+            serde_json::json!({"type":"usage_app","data":{"app":3,"range":"month"}})
+        );
+        assert_eq!(
+            serde_json::to_value(Command::UsageSummary {
+                range: UsageRange::Today
+            })
+            .unwrap(),
+            serde_json::json!({"type":"usage_summary","data":{"range":"today"}})
+        );
+    }
+
+    #[test]
+    fn usage_replies_worst_case_fit_frame() {
+        use lanhawk_core::{
+            APP_NAME_MAX, APP_PATH_MAX, AppId, AppSeries, AppUsage, ByteCounts, RollupBucket,
+            USAGE_APPS_MAX, USAGE_SERIES_TOP, USAGE_TICK_MAX, UsagePoint, UsageSeries,
+            UsageSummary, UsageTick,
+        };
+        // Hourly buckets for a 31-day span: far more than any range uses.
+        const BUCKETS: usize = 744;
+        let app = AppUsage {
+            app_id: AppId(i64::MAX),
+            name: "é".repeat(APP_NAME_MAX),
+            path: Some("é".repeat(APP_PATH_MAX)),
+            bytes_in: u64::MAX,
+            bytes_out: u64::MAX,
+        };
+        let max = ByteCounts {
+            bytes_in: u64::MAX,
+            bytes_out: u64::MAX,
+        };
+        let len = frame_len(Reply::UsageSummary(UsageSummary {
+            collecting: true,
+            apps: vec![app.clone(); USAGE_APPS_MAX],
+            other: max,
+        }));
+        assert!(len < crate::MAX_FRAME as usize, "summary {len}");
+        let series = AppSeries {
+            app_id: Some(AppId(i64::MAX)),
+            name: "é".repeat(APP_NAME_MAX),
+            totals: vec![u64::MAX; BUCKETS],
+        };
+        let len = frame_len(Reply::UsageSeries(UsageSeries {
+            bucket: RollupBucket::Hour,
+            starts: vec![Timestamp(i64::MAX); BUCKETS],
+            series: vec![series; USAGE_SERIES_TOP + 1],
+        }));
+        assert!(len < crate::MAX_FRAME as usize, "series {len}");
+        let point = UsagePoint {
+            start: Timestamp(i64::MAX),
+            bytes_in: u64::MAX,
+            bytes_out: u64::MAX,
+        };
+        let len = frame_len(Reply::UsagePoints(vec![point; BUCKETS]));
+        assert!(len < crate::MAX_FRAME as usize, "points {len}");
+        let tick = ServerMsg::Event(Event::UsageTick(UsageTick {
+            at: Timestamp(i64::MAX),
+            apps: vec![app; USAGE_TICK_MAX],
+            other: max,
+        }));
+        let len = serde_json::to_vec(&tick).unwrap().len();
+        assert!(len < crate::MAX_FRAME as usize, "tick {len}");
     }
 
     #[test]
