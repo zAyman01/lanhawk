@@ -108,7 +108,8 @@ impl DeviceCache {
             Event::DeviceLost { .. }
             | Event::Sample(_)
             | Event::SpeedTestProgress(_)
-            | Event::SpeedTestDone(_) => None,
+            | Event::SpeedTestDone(_)
+            | Event::UsageTick(_) => None,
         }
     }
 }

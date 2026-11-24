@@ -8,6 +8,7 @@ pub mod registry;
 pub mod settings;
 pub mod speed;
 pub mod time;
+pub mod usage;
 
 pub use device::{Device, DeviceId, DeviceType, Observation, ObservationSource, ObserveOutcome};
 pub use event::{Alert, AlertKind, Event};
@@ -22,3 +23,7 @@ pub use speed::{
     bufferbloat_grade,
 };
 pub use time::Timestamp;
+pub use usage::{
+    APP_NAME_MAX, APP_PATH_MAX, AppId, AppSeries, AppUsage, ByteCounts, USAGE_APPS_MAX,
+    USAGE_SERIES_TOP, USAGE_TICK_MAX, UsagePoint, UsageRange, UsageSeries, UsageSummary, UsageTick,
+};
