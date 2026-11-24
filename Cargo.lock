@@ -2289,8 +2289,8 @@ dependencies = [
 name = "lanhawk-usage"
 version = "0.1.0"
 dependencies = [
- "chrono",
  "ferrisetw",
+ "jiff 1.0.2",
  "lanhawk-core",
  "thiserror 2.0.21",
 ]
