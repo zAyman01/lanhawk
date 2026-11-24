@@ -1,0 +1,72 @@
+//! Live checks against the real `Microsoft-Windows-Kernel-Network` provider.
+//! Run from an elevated terminal (kernel providers need admin):
+//! `cargo test -p lanhawk-usage --test live -- --ignored --nocapture --test-threads 1`
+#![cfg(windows)]
+
+use lanhawk_usage::Tally;
+use lanhawk_usage::win::Session;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+fn start() -> (Session, Arc<Mutex<Tally>>) {
+    let tally = Arc::new(Mutex::new(Tally::default()));
+    let (tx, _rx) = mpsc::channel();
+    let s = Session::start(tally.clone(), tx).expect("session starts (run elevated)");
+    // Let the provider enable before generating traffic.
+    std::thread::sleep(Duration::from_secs(2));
+    (s, tally)
+}
+
+#[test]
+#[ignore]
+fn kernel_network_events_counted() {
+    let (s, tally) = start();
+    let req = b"GET / HTTP/1.1\r\nHost: one.one.one.one\r\nConnection: close\r\n\r\n";
+    let mut c = TcpStream::connect("1.1.1.1:80").unwrap();
+    c.write_all(req).unwrap();
+    let mut body = Vec::new();
+    c.read_to_end(&mut body).unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    let counts = tally.lock().unwrap().take();
+    println!("events handled: {}", s.events_handled());
+    let me = counts
+        .get(&std::process::id())
+        .copied()
+        .expect("this process was counted");
+    println!("{me:?}, response {} bytes", body.len());
+    assert!(me.bytes_out >= req.len() as u64);
+    assert!(me.bytes_in > 0);
+}
+
+#[test]
+#[ignore]
+fn loopback_not_counted() {
+    let (_s, tally) = start();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut sock, _) = l.accept().unwrap();
+        sock.write_all(&vec![7u8; 1 << 20]).unwrap();
+    });
+    let mut c = TcpStream::connect(addr).unwrap();
+    let mut got = Vec::new();
+    c.read_to_end(&mut got).unwrap();
+    server.join().unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    let counts = tally.lock().unwrap().take();
+    let me = counts.get(&std::process::id()).copied().unwrap_or_default();
+    println!("{me:?}");
+    assert!(me.total() < 64 * 1024);
+}
+
+#[test]
+#[ignore]
+fn stale_session_replaced() {
+    let (s, _) = start();
+    std::mem::forget(s);
+    let tally = Arc::new(Mutex::new(Tally::default()));
+    let (tx, _rx) = mpsc::channel();
+    assert!(Session::start(tally, tx).is_ok());
+}

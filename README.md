@@ -63,7 +63,7 @@ Without the console helper, the app runs in live-only fallback mode. Console mod
 
 The Metrics page probes the gateway, `1.1.1.1`, `8.8.8.8` and an optional extra host every second while it is open (every 10 seconds otherwise, recorded by the helper even with the app closed), times DNS lookups, and shows the Wi-Fi panel. Wi-Fi details are read by the app, not the helper, because Windows only shares them with apps that have location permission. The Speed page runs speed tests in the helper, on demand or on a schedule (off by default).
 
-Live checks that need real hardware are `#[ignore]`d tests: `cargo test -p lanhawk-metrics --test live -- --ignored --nocapture` (probes and a Cloudflare speed test) and `cargo test -p lanhawk-wifi --test live -- --ignored --nocapture` (Wi-Fi snapshot).
+Live checks that need real hardware are `#[ignore]`d tests: `cargo test -p lanhawk-metrics --test live -- --ignored --nocapture` (probes and a Cloudflare speed test) , `cargo test -p lanhawk-wifi --test live -- --ignored --nocapture` (Wi-Fi snapshot) and, from an elevated terminal, `cargo test -p lanhawk-usage --test live -- --ignored --nocapture --test-threads 1` (ETW per-app usage).
 
 Layout: `crates/` holds the Rust workspace (`lanhawk-app` is the Tauri app, `lanhawk-helper` the service, the rest are domain crates); `ui/` holds the React frontend.
 
