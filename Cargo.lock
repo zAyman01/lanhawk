@@ -2212,11 +2212,13 @@ dependencies = [
 name = "lanhawk-helper"
 version = "0.1.0"
 dependencies = [
+ "jiff 1.0.2",
  "lanhawk-core",
  "lanhawk-ipc",
  "lanhawk-metrics",
  "lanhawk-scan",
  "lanhawk-store",
+ "lanhawk-usage",
  "serde",
  "serde_json",
  "tokio",
