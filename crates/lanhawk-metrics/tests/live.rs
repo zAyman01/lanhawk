@@ -36,16 +36,20 @@ async fn live_cloudflare_speed_test() {
     use std::sync::Arc;
     use tokio_util::sync::CancellationToken;
 
+    // Proves the pipeline end to end on a few MB, not a full-size test:
+    // 2 streams, 2 MB requests, 2 s phases.
+    let config = SpeedTestConfig {
+        latency_probes: 5,
+        streams: 2,
+        phase: std::time::Duration::from_secs(2),
+        warmup: std::time::Duration::from_millis(500),
+        request_bytes: 2_000_000,
+        ..SpeedTestConfig::default()
+    };
     let server = Arc::new(CloudflareServer::new().unwrap());
-    let m = run(
-        server,
-        &SpeedTestConfig::default(),
-        1,
-        CancellationToken::new(),
-        |_| {},
-    )
-    .await
-    .unwrap();
+    let m = run(server, &config, 1, CancellationToken::new(), |_| {})
+        .await
+        .unwrap();
     eprintln!(
         "down {:.1} Mbps, up {:.1} Mbps, latency {:.1} ms, loaded {:.1} ms",
         m.down_bps / 1e6,
