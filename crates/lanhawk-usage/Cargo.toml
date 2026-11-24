@@ -9,3 +9,8 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+lanhawk-core = { version = "0.1.0", path = "../lanhawk-core" }
+chrono = { version = "0.4.45", default-features = false, features = ["std", "clock"] }
+thiserror = "2.0.21"
