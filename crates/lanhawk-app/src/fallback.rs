@@ -2,7 +2,7 @@
 //! into memory. Nothing is saved, so edits are refused.
 
 use lanhawk_core::registry::MemoryRegistry;
-use lanhawk_core::{Event, Settings};
+use lanhawk_core::{ByteCounts, Event, Settings, UsageSeries, UsageSummary};
 use lanhawk_ipc::{Command, Reply};
 use lanhawk_scan::{DiscoveryEngine, ScanReport};
 use std::net::IpAddr;
@@ -54,6 +54,18 @@ impl Fallback {
             Command::GetSettings => Reply::Settings(Settings::default()),
             // The fallback prober reads the app's own live flag.
             Command::SetLiveMode { .. } => Reply::Ok,
+            // Usage history lives in the helper's store.
+            Command::UsageSummary { .. } => Reply::UsageSummary(UsageSummary {
+                collecting: false,
+                apps: vec![],
+                other: ByteCounts::default(),
+            }),
+            Command::UsageSeries { range } => Reply::UsageSeries(UsageSeries {
+                bucket: range.bucket(),
+                starts: vec![],
+                series: vec![],
+            }),
+            Command::UsageApp { .. } => Reply::UsagePoints(vec![]),
             Command::SetLabel { .. }
             | Command::SetPinned { .. }
             | Command::SetTrusted { .. }
@@ -97,6 +109,39 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].mac.to_string(), "da:00:00:00:00:07");
         assert!(list[0].online);
+    }
+
+    #[test]
+    fn fallback_usage_commands() {
+        use lanhawk_core::{AppId, ByteCounts, UsageRange, UsageSeries, UsageSummary};
+        let f = Fallback::new();
+        assert_eq!(
+            f.handle(Command::UsageSummary {
+                range: UsageRange::Today
+            }),
+            Ok(Reply::UsageSummary(UsageSummary {
+                collecting: false,
+                apps: vec![],
+                other: ByteCounts::default(),
+            }))
+        );
+        assert_eq!(
+            f.handle(Command::UsageSeries {
+                range: UsageRange::Month
+            }),
+            Ok(Reply::UsageSeries(UsageSeries {
+                bucket: RollupBucket::Day,
+                starts: vec![],
+                series: vec![],
+            }))
+        );
+        assert_eq!(
+            f.handle(Command::UsageApp {
+                app: AppId(1),
+                range: UsageRange::Week
+            }),
+            Ok(Reply::UsagePoints(vec![]))
+        );
     }
 
     #[test]

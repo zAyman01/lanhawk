@@ -59,4 +59,15 @@ export function bps(n: number): string {
   return `${Math.round(n / 1e3)} kbps`;
 }
 
+/** Bytes, base 1000: "512 B", "1.2 KB", "340.5 MB", "2.1 GB". */
+export function bytes(n: number): string {
+  const units = ["B", "KB", "MB", "GB", "TB", "PB"];
+  let i = 0;
+  while (n >= 1000 && i < units.length - 1) {
+    n /= 1000;
+    i++;
+  }
+  return i === 0 ? `${Math.round(n)} B` : `${n.toFixed(1)} ${units[i]}`;
+}
+
 export { DAY, HOUR, MINUTE };

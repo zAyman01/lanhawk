@@ -15,6 +15,7 @@ mod runtime;
 #[cfg(windows)]
 mod service;
 mod speed;
+mod usage;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

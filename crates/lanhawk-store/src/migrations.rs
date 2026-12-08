@@ -55,6 +55,17 @@ CREATE TABLE speedtests (
 CREATE INDEX speedtests_ts ON speedtests(ts);
 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 "#,
+    r#"
+CREATE TABLE apps (id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, name TEXT NOT NULL, path TEXT);
+CREATE TABLE usage_hourly (
+  hour INTEGER NOT NULL, app INTEGER NOT NULL REFERENCES apps(id),
+  bytes_in INTEGER NOT NULL, bytes_out INTEGER NOT NULL, PRIMARY KEY (hour, app)
+);
+CREATE TABLE usage_daily (
+  day INTEGER NOT NULL, app INTEGER NOT NULL REFERENCES apps(id),
+  bytes_in INTEGER NOT NULL, bytes_out INTEGER NOT NULL, PRIMARY KEY (day, app)
+);
+"#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
@@ -66,4 +77,36 @@ pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
         tx.commit()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migration_3_from_2() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v2.db");
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            for (i, sql) in MIGRATIONS.iter().take(2).enumerate() {
+                let tx = conn.transaction().unwrap();
+                tx.execute_batch(sql).unwrap();
+                tx.pragma_update(None, "user_version", (i + 1) as i64)
+                    .unwrap();
+                tx.commit().unwrap();
+            }
+            conn.execute(
+                "INSERT INTO samples (ts, target, kind, ms) VALUES (1, 'gateway', 'ping', 2.0)",
+                [],
+            )
+            .unwrap();
+        }
+        let s = crate::Store::open(&path).unwrap();
+        assert_eq!(s.schema_version().unwrap(), 3);
+        let kept = s
+            .samples(lanhawk_core::Timestamp(0), lanhawk_core::Timestamp(10))
+            .unwrap();
+        assert_eq!(kept.len(), 1);
+    }
 }

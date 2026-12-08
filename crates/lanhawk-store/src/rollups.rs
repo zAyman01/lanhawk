@@ -52,6 +52,10 @@ impl Store {
             "DELETE FROM samples_hourly WHERE start < ?1",
             [now.0 - HOURLY_KEEP_MS],
         )?;
+        tx.execute(
+            "DELETE FROM usage_hourly WHERE hour < ?1",
+            [now.0 - HOURLY_KEEP_MS],
+        )?;
         tx.commit()?;
         Ok(())
     }

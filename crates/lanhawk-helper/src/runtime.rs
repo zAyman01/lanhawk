@@ -3,6 +3,7 @@
 use crate::handlers::{Handlers, SharedEngine};
 use crate::metrics::{self, LiveLease};
 use crate::speed::{self, SpeedControl};
+use crate::usage::{self, UsageState};
 use lanhawk_core::Event;
 use lanhawk_ipc::win::{PIPE_NAME, bind};
 use lanhawk_metrics::probe::ProbeTargets;
@@ -20,6 +21,8 @@ use tokio::sync::{broadcast, mpsc, watch};
 /// Active sweep cadence (spec 4.1).
 const SCAN_INTERVAL: Duration = Duration::from_secs(60);
 const EVENT_BUFFER: usize = 1024;
+/// How long shutdown waits for the final usage flush.
+const USAGE_FLUSH_GRACE: Duration = Duration::from_secs(5);
 
 pub async fn run(
     data_dir: PathBuf,
@@ -39,6 +42,7 @@ pub async fn run(
         engine
     }));
     let lease = Arc::new(LiveLease::default());
+    let usage_state = Arc::new(UsageState::default());
     let speed = match CloudflareServer::new() {
         Ok(server) => Some(SpeedControl::new(
             tokio::runtime::Handle::current(),
@@ -57,6 +61,7 @@ pub async fn run(
         lease.clone(),
         speed.clone(),
         settings.clone(),
+        usage_state.clone(),
     ));
 
     let listener = bind(PIPE_NAME, vec![allowed_sid])?;
@@ -76,6 +81,12 @@ pub async fn run(
             ProbeTargets::from_network(&scanner.gateways(), &scanner.dns_servers(), custom)
         }
     };
+    let mut usage_task = tokio::spawn(usage::run(
+        engine.clone(),
+        events.clone(),
+        usage_state,
+        shutdown.clone(),
+    ));
     let mut background = vec![tokio::spawn(metrics::run(
         engine.clone(),
         events.clone(),
@@ -128,6 +139,13 @@ pub async fn run(
     };
     if let Some(t) = sweep_task {
         t.abort();
+    }
+    // Usage does a final flush on shutdown; give it a moment.
+    if tokio::time::timeout(USAGE_FLUSH_GRACE, &mut usage_task)
+        .await
+        .is_err()
+    {
+        usage_task.abort();
     }
     for t in background {
         t.abort();

@@ -1,4 +1,4 @@
-use crate::{Device, DeviceId, Sample, SpeedTestOutcome, SpeedTestProgress, Timestamp};
+use crate::{Device, DeviceId, Sample, SpeedTestOutcome, SpeedTestProgress, Timestamp, UsageTick};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -30,6 +30,7 @@ pub enum Event {
     Sample(Sample),
     SpeedTestProgress(SpeedTestProgress),
     SpeedTestDone(SpeedTestOutcome),
+    UsageTick(UsageTick),
 }
 
 #[cfg(test)]
@@ -70,6 +71,27 @@ mod sample_tests {
         assert_eq!(
             v,
             serde_json::json!({"type":"sample","data":{"ts":1,"target":"gateway","kind":"ping","ms":null,"jitter_ms":null,"loss":1.0}})
+        );
+    }
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+    use crate::{ByteCounts, UsageTick};
+
+    #[test]
+    fn usage_tick_json_shape() {
+        let v = serde_json::to_value(Event::UsageTick(UsageTick {
+            at: Timestamp(9),
+            collecting: true,
+            apps: vec![],
+            other: ByteCounts::default(),
+        }))
+        .unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"type":"usage_tick","data":{"at":9,"collecting":true,"apps":[],"other":{"bytes_in":0,"bytes_out":0}}})
         );
     }
 }

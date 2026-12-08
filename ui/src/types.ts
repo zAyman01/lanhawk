@@ -50,7 +50,8 @@ export type LanEvent =
   | { type: "alert"; data: Alert }
   | { type: "sample"; data: Sample }
   | { type: "speed_test_progress"; data: SpeedTestProgress }
-  | { type: "speed_test_done"; data: SpeedTestOutcome };
+  | { type: "speed_test_done"; data: SpeedTestOutcome }
+  | { type: "usage_tick"; data: UsageTick };
 
 export type FallbackReason =
   | { type: "not_running" }
@@ -175,3 +176,56 @@ export type WifiStatus =
   | { type: "radio_off" }
   | { type: "location_denied" }
   | { type: "error"; data: string };
+
+// Per-app usage (crates/lanhawk-core/src/usage.rs). Bytes are u64 on the
+// Rust side; JS numbers are exact up to 9 PB.
+
+export type UsageRange = "today" | "week" | "month";
+
+export interface ByteCounts {
+  bytes_in: number;
+  bytes_out: number;
+}
+
+export interface AppUsage {
+  app_id: number;
+  name: string;
+  path: string | null;
+  bytes_in: number;
+  bytes_out: number;
+}
+
+export interface UsageSummary {
+  /** False while the helper cannot read network activity. */
+  collecting: boolean;
+  apps: AppUsage[];
+  other: ByteCounts;
+}
+
+export interface UsagePoint {
+  start: number;
+  bytes_in: number;
+  bytes_out: number;
+}
+
+export interface AppSeries {
+  /** null for the "Other" series. */
+  app_id: number | null;
+  name: string;
+  /** Bytes in + out at each of `UsageSeries.starts`. */
+  totals: number[];
+}
+
+export interface UsageSeries {
+  bucket: RollupBucket;
+  starts: number[];
+  series: AppSeries[];
+}
+
+export interface UsageTick {
+  at: number;
+  /** Whether the helper is collecting now; a tick with no bytes reports a change of this alone. */
+  collecting: boolean;
+  apps: AppUsage[];
+  other: ByteCounts;
+}

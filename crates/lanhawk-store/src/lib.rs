@@ -4,7 +4,7 @@ mod devices;
 mod migrations;
 mod presence;
 
-use lanhawk_core::DeviceId;
+use lanhawk_core::{AppId, DeviceId};
 use rusqlite::Connection;
 use std::path::Path;
 
@@ -35,6 +35,8 @@ pub enum StoreError {
     Sqlite(#[from] rusqlite::Error),
     #[error("device {0:?} not found")]
     NotFound(DeviceId),
+    #[error("app {0:?} not found")]
+    AppNotFound(AppId),
     #[error("invalid: {0}")]
     Invalid(&'static str),
 }
@@ -78,3 +80,4 @@ mod rollups;
 mod samples;
 mod settings;
 mod speedtests;
+mod usage;

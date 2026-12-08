@@ -2,10 +2,12 @@
 
 use crate::metrics::LiveLease;
 use crate::speed::SpeedControl;
-use lanhawk_core::{Event, Settings, SpeedTrigger};
+use crate::usage::UsageState;
+use lanhawk_core::{Event, Settings, SpeedTrigger, UsageSummary};
 use lanhawk_ipc::{Command, IpcError, Reply};
 use lanhawk_scan::DiscoveryEngine;
 use lanhawk_store::{Store, StoreError};
+use lanhawk_usage::range_start;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use tokio::sync::broadcast;
 
@@ -19,6 +21,7 @@ pub struct Handlers {
     speed: Option<Arc<SpeedControl>>,
     /// Settings in memory; the store keeps the persisted copy.
     pub(crate) settings: Arc<RwLock<Settings>>,
+    pub(crate) usage: Arc<UsageState>,
 }
 
 impl Handlers {
@@ -28,6 +31,7 @@ impl Handlers {
         lease: Arc<LiveLease>,
         speed: Option<Arc<SpeedControl>>,
         settings: Arc<RwLock<Settings>>,
+        usage: Arc<UsageState>,
     ) -> Self {
         Handlers {
             engine,
@@ -35,6 +39,7 @@ impl Handlers {
             lease,
             speed,
             settings,
+            usage,
         }
     }
 
@@ -122,6 +127,27 @@ impl Handlers {
                 *self.settings.write().unwrap_or_else(|p| p.into_inner()) = s.clone();
                 Reply::Settings(s)
             }
+            Command::UsageSummary { range } => {
+                let from = range_start(&jiff::ZonedDateTime::now(), range);
+                let (apps, other) = store.usage_summary(from).map_err(map_err)?;
+                Reply::UsageSummary(UsageSummary {
+                    collecting: self.usage.collecting(),
+                    apps,
+                    other,
+                })
+            }
+            Command::UsageSeries { range } => {
+                let from = range_start(&jiff::ZonedDateTime::now(), range);
+                Reply::UsageSeries(store.usage_series(range.bucket(), from).map_err(map_err)?)
+            }
+            Command::UsageApp { app, range } => {
+                let from = range_start(&jiff::ZonedDateTime::now(), range);
+                Reply::UsagePoints(
+                    store
+                        .usage_app(app, range.bucket(), from)
+                        .map_err(map_err)?,
+                )
+            }
         };
         Ok(reply)
     }
@@ -134,7 +160,7 @@ impl Handlers {
 
 fn map_err(e: StoreError) -> IpcError {
     match e {
-        StoreError::NotFound(_) => IpcError::NotFound,
+        StoreError::NotFound(_) | StoreError::AppNotFound(_) => IpcError::NotFound,
         StoreError::Invalid(msg) => IpcError::Invalid(msg.to_owned()),
         StoreError::Sqlite(e) => {
             tracing::error!(error = %e, "store error");
@@ -194,6 +220,7 @@ mod tests {
             Arc::new(LiveLease::default()),
             None,
             Arc::new(RwLock::new(Settings::default())),
+            Arc::new(crate::usage::UsageState::default()),
         );
         (h, rx, ids[0], ids[1])
     }
@@ -341,5 +368,75 @@ mod tests {
             to: Timestamp(10),
         });
         assert_eq!(r, Ok(Reply::Presence(vec![(Timestamp(0), None)])));
+    }
+
+    #[test]
+    fn collector_down_reports_not_collecting() {
+        let (h, ..) = setup();
+        let r = h.handle(Command::UsageSummary {
+            range: UsageRange::Today,
+        });
+        let Ok(Reply::UsageSummary(s)) = r else {
+            panic!("{r:?}")
+        };
+        assert!(!s.collecting);
+        assert!(s.apps.is_empty());
+        h.usage.set_collecting(true);
+        let Ok(Reply::UsageSummary(s)) = h.handle(Command::UsageSummary {
+            range: UsageRange::Week,
+        }) else {
+            panic!()
+        };
+        assert!(s.collecting);
+    }
+
+    #[test]
+    fn usage_series_and_app() {
+        let (h, ..) = setup();
+        let id = {
+            let eng = h.engine();
+            let mut eng = eng.lock().unwrap();
+            let store = eng.registry_mut();
+            let id = store.app_id("a", "A", None).unwrap();
+            let now = jiff::ZonedDateTime::now();
+            store
+                .add_usage(
+                    lanhawk_usage::hour_start(&now),
+                    lanhawk_usage::day_start(&now),
+                    &[(
+                        id,
+                        ByteCounts {
+                            bytes_in: 3,
+                            bytes_out: 4,
+                        },
+                    )],
+                )
+                .unwrap();
+            id
+        };
+        let Ok(Reply::UsageSeries(s)) = h.handle(Command::UsageSeries {
+            range: UsageRange::Month,
+        }) else {
+            panic!()
+        };
+        assert_eq!(s.bucket, RollupBucket::Day);
+        assert_eq!(s.series[0].totals, vec![7]);
+        let Ok(Reply::UsagePoints(p)) = h.handle(Command::UsageApp {
+            app: id,
+            range: UsageRange::Today,
+        }) else {
+            panic!()
+        };
+        assert_eq!(p.len(), 1);
+    }
+
+    #[test]
+    fn usage_app_not_found() {
+        let (h, ..) = setup();
+        let r = h.handle(Command::UsageApp {
+            app: AppId(999),
+            range: UsageRange::Today,
+        });
+        assert_eq!(r, Err(IpcError::NotFound));
     }
 }

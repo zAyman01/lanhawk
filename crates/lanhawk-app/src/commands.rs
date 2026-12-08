@@ -2,7 +2,8 @@
 
 use crate::backend::{AppBackend, HelperState};
 use lanhawk_core::{
-    Device, DeviceId, RollupBucket, Sample, SampleRollup, Settings, SpeedTest, Timestamp,
+    AppId, Device, DeviceId, RollupBucket, Sample, SampleRollup, Settings, SpeedTest, Timestamp,
+    UsagePoint, UsageRange, UsageSeries, UsageSummary,
 };
 use lanhawk_ipc::{Command, Reply};
 use lanhawk_wifi::WifiStatus;
@@ -174,6 +175,46 @@ pub async fn set_settings(b: Backend<'_>, settings: Settings) -> Res<Settings> {
         Reply::Settings(s) => Ok(s),
         r => Err(unexpected(r)),
     }
+}
+
+#[tauri::command]
+pub async fn usage_summary(b: Backend<'_>, range: UsageRange) -> Res<UsageSummary> {
+    match b.request(Command::UsageSummary { range }).await? {
+        Reply::UsageSummary(s) => Ok(s),
+        r => Err(unexpected(r)),
+    }
+}
+
+#[tauri::command]
+pub async fn usage_series(b: Backend<'_>, range: UsageRange) -> Res<UsageSeries> {
+    match b.request(Command::UsageSeries { range }).await? {
+        Reply::UsageSeries(s) => Ok(s),
+        r => Err(unexpected(r)),
+    }
+}
+
+#[tauri::command]
+pub async fn usage_app(b: Backend<'_>, app: i64, range: UsageRange) -> Res<Vec<UsagePoint>> {
+    let cmd = Command::UsageApp {
+        app: AppId(app),
+        range,
+    };
+    match b.request(cmd).await? {
+        Reply::UsagePoints(p) => Ok(p),
+        r => Err(unexpected(r)),
+    }
+}
+
+/// The exe's icon as PNG bytes; an empty body means "use the generic icon".
+#[tauri::command]
+pub async fn app_icon(path: String) -> Res<tauri::ipc::Response> {
+    if !crate::icon::icon_path_ok(&path) {
+        return Err("Not an app path.".into());
+    }
+    let png = tokio::task::spawn_blocking(move || crate::icon::cached_icon(&path))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(tauri::ipc::Response::new(png.unwrap_or_default()))
 }
 
 /// One immediate read for the panel's first frame; no scan.
