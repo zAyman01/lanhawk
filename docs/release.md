@@ -1,0 +1,38 @@
+# Releasing Lanhawk
+
+A release is one NSIS installer plus `latest.json`, both attached to a GitHub release. Installed copies read `latest.json` from the newest release, download the installer, and the helper installs it without a UAC prompt.
+
+## Once, before the first public release
+
+1. **Update key.** Create it and keep the private half offline, with a backup. Losing it means installed copies can never update again; leaking it lets someone else ship updates to every user.
+
+   ```powershell
+   pnpm tauri signer generate -w "$HOME\lanhawk-update.key"
+   ```
+
+   Copy the content of `lanhawk-update.key.pub` into `crates/lanhawk-core/update-key.pub` and commit that file. While it is empty, the app shows no update controls and the helper refuses every update.
+
+2. **Code-signing certificate.** Without one, SmartScreen warns about the installer. Set `bundle.windows.certificateThumbprint` or `bundle.windows.signCommand` in `crates/lanhawk-app/tauri.conf.json`. Sign `lanhawk-helper.exe` as well: `tauri build` bundles it as a resource and does not sign it.
+
+3. **Speed test terms.** Confirm that Cloudflare's terms allow its speed test endpoints in a distributed app (see the README), or switch the default server.
+
+## Each release
+
+1. Set the new version in `Cargo.toml` (`[workspace.package]`), `crates/lanhawk-app/tauri.conf.json` and `ui/package.json`. Use `major.minor.patch` only; the helper refuses anything else, and anything not newer than what is installed.
+2. Check that CI is green on the commit (`.github/workflows/`), or run its checks locally (see the README).
+3. Build and sign:
+
+   ```powershell
+   $env:TAURI_SIGNING_PRIVATE_KEY_PATH = "$HOME\lanhawk-update.key"
+   pnpm release
+   ```
+
+4. Test the installer on a clean Windows 11 machine, and as an update over the previous release.
+5. Create the GitHub release `v<version>` and attach the installer and `latest.json` from `target\release\bundle\nsis\`. It must be a full release: GitHub's `latest` link skips drafts and pre-releases.
+
+## What protects an update
+
+- The app only finds and downloads the installer. The helper, which runs as LocalSystem, trusts none of that.
+- The helper reads the file into memory, checks its signature against the key compiled into the helper, and writes those same bytes to a folder only SYSTEM and administrators can write to before running them.
+- The version comes from the signed comment in the signature, not from `latest.json`, so an old installer cannot be offered as a new one. Keep the file name `Lanhawk_<version>_x64-setup.exe`.
+- The installer stops and replaces the helper. The new helper then reopens the app in the user's session.

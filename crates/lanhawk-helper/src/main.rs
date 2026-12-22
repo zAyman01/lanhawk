@@ -11,10 +11,16 @@ mod handlers;
 mod metrics;
 mod paths;
 #[cfg(windows)]
+mod router;
+#[cfg(windows)]
 mod runtime;
+#[cfg(windows)]
+mod secrets;
 #[cfg(windows)]
 mod service;
 mod speed;
+#[cfg(windows)]
+mod update;
 mod usage;
 
 use std::path::PathBuf;
@@ -88,7 +94,7 @@ fn console(dir: PathBuf) -> std::io::Result<()> {
             let _ = tokio::signal::ctrl_c().await;
             let _ = stop_tx.send(true);
         });
-        runtime::run(dir, sid, stop_rx).await
+        runtime::run(dir, sid, stop_rx, None).await
     })
 }
 

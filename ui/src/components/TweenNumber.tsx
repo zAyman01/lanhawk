@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { animate, useReducedMotion } from "framer-motion";
+import { animate, useReducedMotionConfig } from "framer-motion";
 import { duration, ease } from "../motion";
 
 /** A number that tweens to each new value; instant with reduced motion. */
@@ -10,7 +10,7 @@ export function TweenNumber({
   value: number | null;
   format: (n: number | null) => string;
 }) {
-  const reduce = useReducedMotion();
+  const reduce = useReducedMotionConfig();
   const [shown, setShown] = useState(value);
   const current = useRef(value);
 

@@ -2,7 +2,9 @@
 
 use crate::handlers::{Handlers, SharedEngine};
 use crate::metrics::{self, LiveLease};
+use crate::router::{self, Lan, RouterControl, Watcher};
 use crate::speed::{self, SpeedControl};
+use crate::update::Updater;
 use crate::usage::{self, UsageState};
 use lanhawk_core::Event;
 use lanhawk_ipc::win::{PIPE_NAME, bind};
@@ -17,17 +19,20 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, watch};
+use tokio::time::Instant;
 
-/// Active sweep cadence (spec 4.1).
-const SCAN_INTERVAL: Duration = Duration::from_secs(60);
+/// How often to check whether a sweep is due; the interval itself is a setting.
+const SCAN_CHECK: Duration = Duration::from_secs(5);
 const EVENT_BUFFER: usize = 1024;
 /// How long shutdown waits for the final usage flush.
 const USAGE_FLUSH_GRACE: Duration = Duration::from_secs(5);
 
+/// `updater` is `None` outside the installed service.
 pub async fn run(
     data_dir: PathBuf,
     allowed_sid: String,
     mut shutdown: watch::Receiver<bool>,
+    updater: Option<Updater>,
 ) -> io::Result<()> {
     std::fs::create_dir_all(&data_dir)?;
     let db = data_dir.join("lanhawk.db");
@@ -55,14 +60,19 @@ pub async fn run(
             None
         }
     };
-    let handlers = Arc::new(Handlers::new(
-        engine.clone(),
-        events.clone(),
-        lease.clone(),
-        speed.clone(),
-        settings.clone(),
-        usage_state.clone(),
-    ));
+    let router = RouterControl::new(&data_dir, events.clone());
+    let handlers = Arc::new(
+        Handlers::new(
+            engine.clone(),
+            events.clone(),
+            lease.clone(),
+            speed.clone(),
+            settings.clone(),
+            usage_state.clone(),
+            router.clone(),
+        )
+        .with_updater(updater),
+    );
 
     let listener = bind(PIPE_NAME, vec![allowed_sid])?;
     let mut ipc = tokio::spawn(listener.run(handlers.clone(), shutdown.clone()));
@@ -87,17 +97,28 @@ pub async fn run(
         usage_state,
         shutdown.clone(),
     ));
-    let mut background = vec![tokio::spawn(metrics::run(
-        engine.clone(),
-        events.clone(),
-        lease,
-        targets,
-        shutdown.clone(),
-    ))];
+    let router_gateways = {
+        let scanner = scanner.clone();
+        move || scanner.gateways()
+    };
+    let mut background = vec![
+        tokio::spawn(metrics::run(
+            engine.clone(),
+            events.clone(),
+            lease,
+            targets,
+            shutdown.clone(),
+        )),
+        tokio::spawn(router::run(
+            Watcher::new(router, Lan, engine.clone(), settings.clone()),
+            router_gateways,
+            shutdown.clone(),
+        )),
+    ];
     if let Some(speed) = speed {
         background.push(tokio::spawn(speed::run_schedule(
             speed,
-            settings,
+            settings.clone(),
             engine.clone(),
             shutdown.clone(),
         )));
@@ -106,12 +127,16 @@ pub async fn run(
     // while a sweep (up to ~50 s on a /22) is in flight.
     let (swept_tx, mut swept) = mpsc::channel::<ScanReport>(1);
     let mut sweep_task: Option<tokio::task::JoinHandle<()>> = None;
-    let mut tick = tokio::time::interval(SCAN_INTERVAL);
+    let mut last_sweep: Option<Instant> = None;
+    let mut tick = tokio::time::interval(SCAN_CHECK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let result = loop {
         tokio::select! {
-            _ = tick.tick() => {
-                if sweep_task.as_ref().is_none_or(|t| t.is_finished()) {
+            now = tick.tick() => {
+                let every = settings.read().unwrap_or_else(|p| p.into_inner()).scan_interval_secs;
+                let due = last_sweep.is_none_or(|t| now - t >= Duration::from_secs(every.into()));
+                if due && sweep_task.as_ref().is_none_or(|t| t.is_finished()) {
+                    last_sweep = Some(now);
                     let (sc, tx) = (scanner.clone(), swept_tx.clone());
                     sweep_task = Some(tokio::spawn(async move {
                         let _ = tx.send(sc.sweep().await).await;

@@ -2,6 +2,7 @@
 
 use crate::paths::{HelperConfig, choose_allowed_sid, data_dir, secure_data_dir};
 use crate::runtime;
+use crate::update::{self, Updater};
 use lanhawk_ipc::win::current_user_sid;
 use std::ffi::OsString;
 use std::io;
@@ -66,10 +67,12 @@ fn run_service() -> io::Result<()> {
     let result = secure_data_dir(&dir)
         .and_then(|()| HelperConfig::load(&dir))
         .and_then(|cfg| {
+            update::finish(&dir, &cfg.allowed_user_sid);
             tokio::runtime::Runtime::new()?.block_on(runtime::run(
                 dir.clone(),
                 cfg.allowed_user_sid,
                 stop_rx,
+                Some(Updater::new(&dir)),
             ))
         });
     if let Err(e) = &result {

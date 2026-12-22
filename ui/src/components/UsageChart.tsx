@@ -18,19 +18,19 @@ function summaryText(s: UsageSeries): string {
   const all = sums.reduce((a, x) => a + x.sum, 0);
   if (all === 0) return "No network activity in this range.";
   const top = [...sums].sort((a, b) => b.sum - a.sum)[0]!;
-  return `${bytes(all)} in total. Top app: ${top.name}, ${bytes(top.sum)}.`;
+  return `${bytes(all)} in total. Most: ${top.name}, ${bytes(top.sum)}.`;
 }
 
-/** Stacked area of the top apps plus Other; the legend scrubs per bucket. */
+/** Stacked area of the top apps or devices plus Other; the legend scrubs per bucket. */
 export function UsageChart({ series }: { series: UsageSeries }) {
   const raw = useRef(series);
   raw.current = series;
-  const signature = `${series.bucket}|${series.series.map((x) => x.app_id ?? "other").join(",")}`;
+  const signature = `${series.bucket}|${series.series.map((x) => x.id ?? "other").join(",")}`;
 
   const options = useMemo<Omit<uPlot.Options, "width" | "height">>(() => {
     const s = raw.current;
     // Cumulative series are drawn from the top of the stack down, so each
-    // app's band paints over the ones above it.
+    // band paints over the ones above it.
     const order = s.series.map((_, i) => s.series.length - 1 - i);
     return {
       ms: 1,
@@ -41,7 +41,7 @@ export function UsageChart({ series }: { series: UsageSeries }) {
         {},
         ...order.map((i) => {
           const x = s.series[i]!;
-          const c = colorFor(i, x.app_id === null);
+          const c = colorFor(i, x.id === null);
           return {
             label: x.name,
             stroke: c,

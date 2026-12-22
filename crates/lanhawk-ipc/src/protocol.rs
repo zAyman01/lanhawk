@@ -1,13 +1,14 @@
 //! Messages exchanged on the pipe. Fixed, typed command set: no arbitrary execution.
 
 use lanhawk_core::{
-    Alert, AppId, Device, DeviceId, Event, RollupBucket, Sample, SampleRollup, Settings, SpeedTest,
-    Timestamp, UsagePoint, UsageRange, UsageSeries, UsageSummary,
+    Alert, AppId, Device, DeviceId, DeviceUsage, Event, RollupBucket, RouterCredentials,
+    RouterStatus, Sample, SampleRollup, Settings, SpeedTest, Timestamp, UsagePoint, UsageRange,
+    UsageSeries, UsageSummary,
 };
 use serde::{Deserialize, Serialize};
 
 /// Bumped on any incompatible change. App and helper must match exactly.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
@@ -98,6 +99,32 @@ pub enum Command {
         app: AppId,
         range: UsageRange,
     },
+    RouterStatus,
+    /// Saves the login for the current router; the reply never repeats it.
+    SetRouterCredentials(RouterCredentials),
+    /// Forgets the login and key of the current router.
+    ClearRouterCredentials,
+    /// The public key to add to the router. The private key stays in the helper.
+    GenerateRouterKey,
+    /// Looks at the router again.
+    DetectRouter,
+    /// Devices by total over the range; needs a router that reports traffic.
+    DeviceUsageSummary {
+        range: UsageRange,
+    },
+    DeviceUsageSeries {
+        range: UsageRange,
+    },
+    /// One device's buckets over the range.
+    DeviceUsage {
+        device: DeviceId,
+        range: UsageRange,
+    },
+    /// Installs a downloaded installer after checking its signature.
+    ApplyUpdate {
+        path: String,
+        signature: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -110,12 +137,18 @@ pub enum Reply {
     Ok,
     Samples(Vec<Sample>),
     Rollups(Vec<SampleRollup>),
-    SpeedTestStarted { run: u64 },
+    SpeedTestStarted {
+        run: u64,
+    },
     SpeedTests(Vec<SpeedTest>),
     Settings(Settings),
     UsageSummary(UsageSummary),
     UsageSeries(UsageSeries),
     UsagePoints(Vec<UsagePoint>),
+    RouterStatus(Box<RouterStatus>),
+    /// OpenSSH public key line.
+    RouterKey(String),
+    DeviceUsage(Vec<DeviceUsage>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -224,9 +257,9 @@ mod tests {
     #[test]
     fn usage_replies_worst_case_fit_frame() {
         use lanhawk_core::{
-            APP_NAME_MAX, APP_PATH_MAX, AppId, AppSeries, AppUsage, ByteCounts, RollupBucket,
-            USAGE_APPS_MAX, USAGE_SERIES_TOP, USAGE_TICK_MAX, UsagePoint, UsageSeries,
-            UsageSummary, UsageTick,
+            APP_NAME_MAX, APP_PATH_MAX, AppId, AppUsage, ByteCounts, DeviceUsage, DeviceUsageTick,
+            RollupBucket, SeriesRow, USAGE_APPS_MAX, USAGE_DEVICES_MAX, USAGE_SERIES_TOP,
+            USAGE_TICK_MAX, UsagePoint, UsageSeries, UsageSummary, UsageTick,
         };
         // Hourly buckets for a 31-day span: far more than any range uses.
         const BUCKETS: usize = 744;
@@ -247,8 +280,8 @@ mod tests {
             other: max,
         }));
         assert!(len < crate::MAX_FRAME as usize, "summary {len}");
-        let series = AppSeries {
-            app_id: Some(AppId(i64::MAX)),
+        let series = SeriesRow {
+            id: Some(i64::MAX),
             name: "é".repeat(APP_NAME_MAX),
             totals: vec![u64::MAX; BUCKETS],
         };
@@ -273,6 +306,43 @@ mod tests {
         }));
         let len = serde_json::to_vec(&tick).unwrap().len();
         assert!(len < crate::MAX_FRAME as usize, "tick {len}");
+        let device = DeviceUsage {
+            device_id: DeviceId(i64::MAX),
+            bytes_in: u64::MAX,
+            bytes_out: u64::MAX,
+        };
+        let len = frame_len(Reply::DeviceUsage(vec![device; USAGE_DEVICES_MAX]));
+        assert!(len < crate::MAX_FRAME as usize, "devices {len}");
+        let tick = ServerMsg::Event(Event::DeviceUsageTick(DeviceUsageTick {
+            at: Timestamp(i64::MAX),
+            hour: Timestamp(i64::MAX),
+            devices: vec![device; USAGE_DEVICES_MAX],
+        }));
+        let len = serde_json::to_vec(&tick).unwrap().len();
+        assert!(len < crate::MAX_FRAME as usize, "device tick {len}");
+    }
+
+    #[test]
+    fn router_command_json_shape_and_redaction() {
+        use lanhawk_core::Secret;
+        let cmd = Command::SetRouterCredentials(RouterCredentials::SshPassword {
+            username: "root".into(),
+            password: Secret("hunter2".into()),
+            port: 22,
+        });
+        assert_eq!(
+            serde_json::to_value(&cmd).unwrap(),
+            serde_json::json!({"type":"set_router_credentials","data":{"type":"ssh_password",
+                "data":{"username":"root","password":"hunter2","port":22}}})
+        );
+        let shown = format!(
+            "{:?}",
+            ClientMsg::Request {
+                id: 1,
+                command: cmd
+            }
+        );
+        assert!(!shown.contains("hunter2"), "{shown}");
     }
 
     #[test]

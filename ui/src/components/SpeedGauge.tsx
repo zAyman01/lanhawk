@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { motion, useReducedMotion, useSpring, useTransform } from "framer-motion";
+import { motion, useReducedMotionConfig, useSpring, useTransform } from "framer-motion";
 import { bps, ms } from "../format";
 import type { SpeedRunState } from "../speed";
 
@@ -34,7 +34,7 @@ const TICKS = [1e6, 1e7, 1e8, 1e9];
 
 /** Log-scale speed gauge: live speed while running, last result when idle. */
 export function SpeedGauge({ state, lastDown }: { state: SpeedRunState; lastDown: number | null }) {
-  const reduce = useReducedMotion();
+  const reduce = useReducedMotionConfig();
   const running = state.type === "running" ? state : null;
   const value = running
     ? (running.phase === "latency" ? 0 : (running.current_bps ?? 0))

@@ -1,29 +1,103 @@
-//! Per-app usage by local hour and local day (design: M3 usage).
-//! `usage_hourly.hour` is the start of a local clock hour and
-//! `usage_daily.day` the start of a local date, both as Unix ms, so every
-//! hour belongs to exactly one day.
+//! Usage per app and per device by local hour and local day.
+//! `hour` is the start of a local clock hour and `day` the start of a local
+//! date, both as Unix ms, so every hour belongs to exactly one day.
 
 use crate::{Store, StoreError};
 use lanhawk_core::{
-    AppId, AppSeries, AppUsage, ByteCounts, RollupBucket, Timestamp, USAGE_APPS_MAX,
-    USAGE_SERIES_TOP, UsagePoint, UsageSeries,
+    AppId, AppUsage, ByteCounts, DeviceId, DeviceUsage, RollupBucket, SeriesRow, Timestamp,
+    USAGE_APPS_MAX, USAGE_DEVICES_MAX, USAGE_SERIES_TOP, UsagePoint, UsageSeries,
 };
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashMap;
 
-fn to_sql(n: u64) -> i64 {
+pub(crate) fn to_sql(n: u64) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
 }
 
-fn from_sql(n: i64) -> u64 {
+pub(crate) fn from_sql(n: i64) -> u64 {
     n.max(0) as u64
 }
 
-fn table(bucket: RollupBucket) -> (&'static str, &'static str) {
-    match bucket {
-        RollupBucket::Hour => ("usage_hourly", "hour"),
-        RollupBucket::Day => ("usage_daily", "day"),
+/// Whose usage: the two table pairs share one shape.
+pub(crate) struct Subject {
+    hourly: &'static str,
+    daily: &'static str,
+    /// The owner column of both tables.
+    col: &'static str,
+    /// The owner's table and display name (as `o`).
+    owner: &'static str,
+    name: &'static str,
+}
+
+pub(crate) const APPS: Subject = Subject {
+    hourly: "usage_hourly",
+    daily: "usage_daily",
+    col: "app",
+    owner: "apps",
+    name: "o.name",
+};
+pub(crate) const DEVICES: Subject = Subject {
+    hourly: "usage_device_hourly",
+    daily: "usage_device_daily",
+    col: "device",
+    owner: "devices",
+    name: "coalesce(o.label, o.hostname, o.mac)",
+};
+
+impl Subject {
+    fn table(&self, bucket: RollupBucket) -> (&'static str, &'static str) {
+        match bucket {
+            RollupBucket::Hour => (self.hourly, "hour"),
+            RollupBucket::Day => (self.daily, "day"),
+        }
     }
+}
+
+/// Adds bytes to one local hour and its local day.
+pub(crate) fn add_rows(
+    conn: &Connection,
+    who: &Subject,
+    hour: Timestamp,
+    day: Timestamp,
+    rows: &[(i64, ByteCounts)],
+) -> rusqlite::Result<()> {
+    let col = who.col;
+    for (bucket, at) in [(RollupBucket::Hour, hour), (RollupBucket::Day, day)] {
+        let (t, start) = who.table(bucket);
+        let mut st = conn.prepare_cached(&format!(
+            "INSERT INTO {t} ({start}, {col}, bytes_in, bytes_out) VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT({start}, {col}) DO UPDATE SET \
+             bytes_in = bytes_in + excluded.bytes_in, \
+             bytes_out = bytes_out + excluded.bytes_out"
+        ))?;
+        for (id, c) in rows {
+            st.execute(params![at.0, id, to_sql(c.bytes_in), to_sql(c.bytes_out)])?;
+        }
+    }
+    Ok(())
+}
+
+/// Moves one device's usage to another, adding where both have the bucket.
+pub(crate) fn move_device_usage(
+    conn: &Connection,
+    from: DeviceId,
+    into: DeviceId,
+) -> rusqlite::Result<()> {
+    for bucket in [RollupBucket::Hour, RollupBucket::Day] {
+        let (t, start) = DEVICES.table(bucket);
+        conn.execute(
+            &format!(
+                "INSERT INTO {t} ({start}, device, bytes_in, bytes_out) \
+                 SELECT {start}, ?2, bytes_in, bytes_out FROM {t} WHERE device = ?1 \
+                 ON CONFLICT({start}, device) DO UPDATE SET \
+                 bytes_in = bytes_in + excluded.bytes_in, \
+                 bytes_out = bytes_out + excluded.bytes_out"
+            ),
+            params![from.0, into.0],
+        )?;
+        conn.execute(&format!("DELETE FROM {t} WHERE device = ?1"), [from.0])?;
+    }
+    Ok(())
 }
 
 impl Store {
@@ -52,23 +126,9 @@ impl Store {
         day: Timestamp,
         rows: &[(AppId, ByteCounts)],
     ) -> Result<(), StoreError> {
+        let rows: Vec<_> = rows.iter().map(|(app, c)| (app.0, *c)).collect();
         let tx = self.conn.transaction()?;
-        for (t, col, at) in [("usage_hourly", "hour", hour), ("usage_daily", "day", day)] {
-            let mut st = tx.prepare_cached(&format!(
-                "INSERT INTO {t} ({col}, app, bytes_in, bytes_out) VALUES (?1, ?2, ?3, ?4) \
-                 ON CONFLICT({col}, app) DO UPDATE SET \
-                 bytes_in = bytes_in + excluded.bytes_in, \
-                 bytes_out = bytes_out + excluded.bytes_out"
-            ))?;
-            for (app, c) in rows {
-                st.execute(params![
-                    at.0,
-                    app.0,
-                    to_sql(c.bytes_in),
-                    to_sql(c.bytes_out)
-                ])?;
-            }
-        }
+        add_rows(&tx, &APPS, hour, day, &rows)?;
         tx.commit()?;
         Ok(())
     }
@@ -105,17 +165,59 @@ impl Store {
         Ok((apps, other))
     }
 
-    /// Stacked-chart data from `from`: the top apps by range total, then
-    /// "Other" when the rest is non-zero. Buckets with data only.
+    /// Devices by total over local days `>= from_day`, at most
+    /// `USAGE_DEVICES_MAX`.
+    pub fn device_usage_summary(
+        &self,
+        from_day: Timestamp,
+    ) -> Result<Vec<DeviceUsage>, StoreError> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT device, SUM(bytes_in), SUM(bytes_out) FROM usage_device_daily \
+             WHERE day >= ?1 GROUP BY device \
+             ORDER BY SUM(bytes_in) + SUM(bytes_out) DESC, device LIMIT ?2",
+        )?;
+        let rows = st.query_map(params![from_day.0, USAGE_DEVICES_MAX as i64], |r| {
+            Ok(DeviceUsage {
+                device_id: DeviceId(r.get(0)?),
+                bytes_in: from_sql(r.get(1)?),
+                bytes_out: from_sql(r.get(2)?),
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Stacked-chart data of apps from `from`.
     pub fn usage_series(
         &self,
         bucket: RollupBucket,
         from: Timestamp,
     ) -> Result<UsageSeries, StoreError> {
-        let (t, col) = table(bucket);
+        self.series(&APPS, bucket, from)
+    }
+
+    /// Stacked-chart data of devices from `from`.
+    pub fn device_usage_series(
+        &self,
+        bucket: RollupBucket,
+        from: Timestamp,
+    ) -> Result<UsageSeries, StoreError> {
+        self.series(&DEVICES, bucket, from)
+    }
+
+    /// The top owners by range total, then "Other" when the rest is
+    /// non-zero. Buckets with data only.
+    fn series(
+        &self,
+        who: &Subject,
+        bucket: RollupBucket,
+        from: Timestamp,
+    ) -> Result<UsageSeries, StoreError> {
+        let (t, start) = who.table(bucket);
+        let (col, owner, name) = (who.col, who.owner, who.name);
         let mut st = self.conn.prepare_cached(&format!(
-            "SELECT u.app, a.name FROM {t} u JOIN apps a ON a.id = u.app WHERE u.{col} >= ?1 \
-             GROUP BY u.app ORDER BY SUM(u.bytes_in) + SUM(u.bytes_out) DESC, a.name LIMIT ?2"
+            "SELECT u.{col}, {name} FROM {t} u JOIN {owner} o ON o.id = u.{col} \
+             WHERE u.{start} >= ?1 GROUP BY u.{col} \
+             ORDER BY SUM(u.bytes_in) + SUM(u.bytes_out) DESC, {name} LIMIT ?2"
         ))?;
         let top: Vec<(i64, String)> = st
             .query_map(params![from.0, USAGE_SERIES_TOP as i64], |r| {
@@ -123,7 +225,8 @@ impl Store {
             })?
             .collect::<Result<_, _>>()?;
         let mut st = self.conn.prepare_cached(&format!(
-            "SELECT {col}, app, bytes_in + bytes_out FROM {t} WHERE {col} >= ?1 ORDER BY {col}"
+            "SELECT {start}, {col}, bytes_in + bytes_out FROM {t} \
+             WHERE {start} >= ?1 ORDER BY {start}"
         ))?;
         let rows: Vec<(i64, i64, i64)> = st
             .query_map([from.0], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -136,17 +239,17 @@ impl Store {
             .enumerate()
             .map(|(i, (id, _))| (*id, i))
             .collect();
-        let mut series: Vec<AppSeries> = top
+        let mut series: Vec<SeriesRow> = top
             .into_iter()
-            .map(|(id, name)| AppSeries {
-                app_id: Some(AppId(id)),
+            .map(|(id, name)| SeriesRow {
+                id: Some(id),
                 name,
                 totals: vec![0; starts.len()],
             })
             .collect();
         let mut other = vec![0u64; starts.len()];
-        for (at, app, total) in rows {
-            let target = match index.get(&app) {
+        for (at, id, total) in rows {
+            let target = match index.get(&id) {
                 Some(&i) => &mut series[i].totals,
                 None => &mut other,
             };
@@ -154,8 +257,8 @@ impl Store {
             *cell = cell.saturating_add(from_sql(total));
         }
         if other.iter().any(|&v| v > 0) {
-            series.push(AppSeries {
-                app_id: None,
+            series.push(SeriesRow {
+                id: None,
                 name: "Other".into(),
                 totals: other,
             });
@@ -174,27 +277,54 @@ impl Store {
         bucket: RollupBucket,
         from: Timestamp,
     ) -> Result<Vec<UsagePoint>, StoreError> {
+        self.points(&APPS, app.0, bucket, from)?
+            .ok_or(StoreError::AppNotFound(app))
+    }
+
+    /// One device's buckets from `from`, oldest first.
+    pub fn device_usage(
+        &self,
+        device: DeviceId,
+        bucket: RollupBucket,
+        from: Timestamp,
+    ) -> Result<Vec<UsagePoint>, StoreError> {
+        self.points(&DEVICES, device.0, bucket, from)?
+            .ok_or(StoreError::NotFound(device))
+    }
+
+    /// `None` when the owner does not exist.
+    fn points(
+        &self,
+        who: &Subject,
+        id: i64,
+        bucket: RollupBucket,
+        from: Timestamp,
+    ) -> Result<Option<Vec<UsagePoint>>, StoreError> {
         let known: Option<i64> = self
             .conn
-            .query_row("SELECT id FROM apps WHERE id = ?1", [app.0], |r| r.get(0))
+            .query_row(
+                &format!("SELECT id FROM {} WHERE id = ?1", who.owner),
+                [id],
+                |r| r.get(0),
+            )
             .optional()?;
         if known.is_none() {
-            return Err(StoreError::AppNotFound(app));
+            return Ok(None);
         }
-        let (t, col) = table(bucket);
+        let (t, start) = who.table(bucket);
         let mut st = self.conn.prepare_cached(&format!(
-            "SELECT {col}, bytes_in, bytes_out FROM {t} WHERE app = ?1 AND {col} >= ?2 ORDER BY {col}"
+            "SELECT {start}, bytes_in, bytes_out FROM {t} \
+             WHERE {} = ?1 AND {start} >= ?2 ORDER BY {start}",
+            who.col
         ))?;
-        let pts = st
-            .query_map(params![app.0, from.0], |r| {
-                Ok(UsagePoint {
-                    start: Timestamp(r.get(0)?),
-                    bytes_in: from_sql(r.get(1)?),
-                    bytes_out: from_sql(r.get(2)?),
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(pts)
+        let pts = st.query_map(params![id, from.0], |r| {
+            Ok(UsagePoint {
+                start: Timestamp(r.get(0)?),
+                bytes_in: from_sql(r.get(1)?),
+                bytes_out: from_sql(r.get(2)?),
+            })
+        })?;
+        Ok(Some(pts.collect::<Result<_, _>>()?))
     }
 }
 
@@ -306,7 +436,7 @@ mod tests {
         assert_eq!(series.series.len(), 9);
         assert_eq!(series.series[0].name, "app9");
         let last = series.series.last().unwrap();
-        assert_eq!((last.app_id, last.name.as_str()), (None, "Other"));
+        assert_eq!((last.id, last.name.as_str()), (None, "Other"));
         // app0 and app1 are the smallest; only app9 used the second hour.
         assert_eq!(last.totals, vec![100 + 101, 0]);
         assert_eq!(series.series[0].totals, vec![109, 109]);
@@ -321,7 +451,7 @@ mod tests {
             .unwrap();
         let series = s.usage_series(RollupBucket::Day, Timestamp(0)).unwrap();
         assert_eq!(series.series.len(), 1);
-        assert_eq!(series.series[0].app_id, Some(a));
+        assert_eq!(series.series[0].id, Some(a.0));
     }
 
     #[test]

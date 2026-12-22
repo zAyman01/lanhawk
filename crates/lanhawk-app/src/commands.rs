@@ -1,14 +1,17 @@
 //! Tauri commands called by the UI. Errors cross as plain strings.
 
 use crate::backend::{AppBackend, HelperState};
+use crate::update::{UpdateStatus, Updates};
 use lanhawk_core::{
-    AppId, Device, DeviceId, RollupBucket, Sample, SampleRollup, Settings, SpeedTest, Timestamp,
-    UsagePoint, UsageRange, UsageSeries, UsageSummary,
+    AppId, Device, DeviceId, DeviceUsage, RollupBucket, RouterCredentials, RouterStatus, Sample,
+    SampleRollup, Settings, SpeedTest, Timestamp, UsagePoint, UsageRange, UsageSeries,
+    UsageSummary,
 };
 use lanhawk_ipc::{Command, Reply};
 use lanhawk_wifi::WifiStatus;
 use std::sync::Arc;
-use tauri::State;
+use tauri::{AppHandle, State};
+use tauri_plugin_autostart::ManagerExt;
 
 type Backend<'a> = State<'a, Arc<AppBackend>>;
 type Res<T> = Result<T, String>;
@@ -16,6 +19,13 @@ type Res<T> = Result<T, String>;
 fn unexpected(r: Reply) -> String {
     tracing::error!(?r, "unexpected reply");
     "Unexpected reply from the background service.".to_owned()
+}
+
+async fn done(b: &AppBackend, cmd: Command) -> Res<()> {
+    match b.request(cmd).await? {
+        Reply::Ok => Ok(()),
+        r => Err(unexpected(r)),
+    }
 }
 
 async fn device(b: &AppBackend, cmd: Command) -> Res<Device> {
@@ -147,10 +157,7 @@ pub async fn start_speed_test(b: Backend<'_>) -> Res<u64> {
 
 #[tauri::command]
 pub async fn cancel_speed_test(b: Backend<'_>) -> Res<()> {
-    match b.request(Command::CancelSpeedTest).await? {
-        Reply::Ok => Ok(()),
-        r => Err(unexpected(r)),
-    }
+    done(&b, Command::CancelSpeedTest).await
 }
 
 #[tauri::command]
@@ -203,6 +210,83 @@ pub async fn usage_app(b: Backend<'_>, app: i64, range: UsageRange) -> Res<Vec<U
         Reply::UsagePoints(p) => Ok(p),
         r => Err(unexpected(r)),
     }
+}
+
+#[tauri::command]
+pub async fn router_status(b: Backend<'_>) -> Res<RouterStatus> {
+    match b.request(Command::RouterStatus).await? {
+        Reply::RouterStatus(s) => Ok(*s),
+        r => Err(unexpected(r)),
+    }
+}
+
+#[tauri::command]
+pub async fn set_router_credentials(b: Backend<'_>, credentials: RouterCredentials) -> Res<()> {
+    done(&b, Command::SetRouterCredentials(credentials)).await
+}
+
+#[tauri::command]
+pub async fn clear_router_credentials(b: Backend<'_>) -> Res<()> {
+    done(&b, Command::ClearRouterCredentials).await
+}
+
+/// The public key line to add to the router.
+#[tauri::command]
+pub async fn generate_router_key(b: Backend<'_>) -> Res<String> {
+    match b.request(Command::GenerateRouterKey).await? {
+        Reply::RouterKey(k) => Ok(k),
+        r => Err(unexpected(r)),
+    }
+}
+
+#[tauri::command]
+pub async fn detect_router(b: Backend<'_>) -> Res<()> {
+    done(&b, Command::DetectRouter).await
+}
+
+#[tauri::command]
+pub async fn device_usage_summary(b: Backend<'_>, range: UsageRange) -> Res<Vec<DeviceUsage>> {
+    match b.request(Command::DeviceUsageSummary { range }).await? {
+        Reply::DeviceUsage(d) => Ok(d),
+        r => Err(unexpected(r)),
+    }
+}
+
+#[tauri::command]
+pub async fn device_usage_series(b: Backend<'_>, range: UsageRange) -> Res<UsageSeries> {
+    match b.request(Command::DeviceUsageSeries { range }).await? {
+        Reply::UsageSeries(s) => Ok(s),
+        r => Err(unexpected(r)),
+    }
+}
+
+#[tauri::command]
+pub async fn device_usage(b: Backend<'_>, device: i64, range: UsageRange) -> Res<Vec<UsagePoint>> {
+    let cmd = Command::DeviceUsage {
+        device: DeviceId(device),
+        range,
+    };
+    match b.request(cmd).await? {
+        Reply::UsagePoints(p) => Ok(p),
+        r => Err(unexpected(r)),
+    }
+}
+
+/// Whether Lanhawk starts with Windows, minimized to the tray.
+#[tauri::command]
+pub fn get_autostart(app: AppHandle) -> Res<bool> {
+    app.autolaunch().is_enabled().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn set_autostart(app: AppHandle, on: bool) -> Res<()> {
+    let launch = app.autolaunch();
+    if on {
+        launch.enable()
+    } else {
+        launch.disable()
+    }
+    .map_err(|e| e.to_string())
 }
 
 /// The exe's icon as PNG bytes; an empty body means "use the generic icon".
@@ -282,4 +366,24 @@ pub fn repair_helper() -> Res<()> {
         5 => Err("Repair needs administrator approval.".into()),
         c => Err(format!("Could not start repair (code {c}).")),
     }
+}
+
+#[tauri::command]
+pub fn update_status(u: State<'_, Arc<Updates>>) -> UpdateStatus {
+    u.status()
+}
+
+/// The outcome arrives as `lanhawk://update`.
+#[tauri::command]
+pub async fn check_update(app: AppHandle, u: State<'_, Arc<Updates>>) -> Res<()> {
+    u.check(&app).await;
+    Ok(())
+}
+
+/// Downloads and installs the update found by the last check. On success the
+/// installer closes this app and the new helper reopens it.
+#[tauri::command]
+pub async fn install_update(app: AppHandle, b: Backend<'_>, u: State<'_, Arc<Updates>>) -> Res<()> {
+    u.install(&app, &b).await;
+    Ok(())
 }

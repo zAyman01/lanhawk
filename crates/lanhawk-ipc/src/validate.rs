@@ -1,7 +1,11 @@
 //! Input validation at the IPC boundary. Returns the normalized command.
 
 use crate::{Command, IpcError};
-use lanhawk_core::{PROBE_HOST_MAX, RollupBucket, SPEEDTEST_INTERVALS, Settings, Timestamp};
+use lanhawk_core::{
+    HOURLY_KEEP_DAYS, PROBE_HOST_MAX, RAW_KEEP_DAYS, ROUTER_SECRET_MAX, ROUTER_USERNAME_MAX,
+    RollupBucket, RouterCredentials, SCAN_INTERVALS, SNMP_PASSWORD_MIN, SPEEDTEST_INTERVALS,
+    Secret, Settings, Timestamp,
+};
 
 pub const MAX_LABEL_CHARS: usize = 64;
 const DAY_MS: i64 = 86_400_000;
@@ -12,6 +16,8 @@ const MAX_SAMPLES_RANGE_MS: i64 = 600_000;
 const MAX_HOURLY_RANGE_MS: i64 = 7 * DAY_MS;
 const MAX_DAILY_RANGE_MS: i64 = 400 * DAY_MS;
 const MAX_SPEED_TESTS: u32 = 500;
+const MAX_UPDATE_PATH: usize = 1024;
+const MAX_SIGNATURE: usize = 4096;
 
 fn invalid(msg: &str) -> IpcError {
     IpcError::Invalid(msg.to_owned())
@@ -42,9 +48,95 @@ fn validate_settings(s: Settings) -> Result<Settings, IpcError> {
     {
         return Err(invalid("unsupported speed test interval"));
     }
-    Ok(Settings {
-        probe_host,
-        speedtest_every_hours: s.speedtest_every_hours,
+    for (value, allowed, msg) in [
+        (
+            s.scan_interval_secs,
+            &SCAN_INTERVALS[..],
+            "unsupported scan interval",
+        ),
+        (
+            s.raw_keep_days,
+            &RAW_KEEP_DAYS,
+            "unsupported retention for raw data",
+        ),
+        (
+            s.hourly_keep_days,
+            &HOURLY_KEEP_DAYS,
+            "unsupported retention for hourly data",
+        ),
+    ] {
+        if !allowed.contains(&value) {
+            return Err(invalid(msg));
+        }
+    }
+    Ok(Settings { probe_host, ..s })
+}
+
+fn username(raw: String) -> Result<String, IpcError> {
+    let name = raw.trim();
+    if name.is_empty() || name.len() > ROUTER_USERNAME_MAX || name.chars().any(char::is_control) {
+        return Err(invalid(
+            "enter the router's user name (up to 64 characters)",
+        ));
+    }
+    Ok(name.to_owned())
+}
+
+/// Secrets are used exactly as typed.
+fn secret_ok(s: &Secret, min: usize) -> bool {
+    (min..=ROUTER_SECRET_MAX).contains(&s.0.len()) && !s.0.chars().any(char::is_control)
+}
+
+fn validate_credentials(c: RouterCredentials) -> Result<RouterCredentials, IpcError> {
+    use RouterCredentials::{SnmpCommunity, SnmpUser, SshKey, SshPassword};
+    Ok(match c {
+        SshPassword { port: 0, .. } | SshKey { port: 0, .. } => {
+            return Err(invalid("port must be 1 to 65535"));
+        }
+        SshPassword {
+            username: u,
+            password,
+            port,
+        } => {
+            // A fresh OpenWrt has no root password.
+            if !secret_ok(&password, 0) {
+                return Err(invalid(
+                    "the password is too long or has control characters",
+                ));
+            }
+            SshPassword {
+                username: username(u)?,
+                password,
+                port,
+            }
+        }
+        SshKey { username: u, port } => SshKey {
+            username: username(u)?,
+            port,
+        },
+        SnmpCommunity { community } => {
+            if !secret_ok(&community, 1) {
+                return Err(invalid("enter the SNMP community"));
+            }
+            SnmpCommunity { community }
+        }
+        SnmpUser {
+            username: u,
+            auth,
+            password,
+            privacy,
+        } => {
+            let ok = |s: &Secret| secret_ok(s, SNMP_PASSWORD_MIN);
+            if !ok(&password) || !privacy.as_ref().is_none_or(ok) {
+                return Err(invalid("SNMP passwords have at least 8 characters"));
+            }
+            SnmpUser {
+                username: username(u)?,
+                auth,
+                password,
+                privacy,
+            }
+        }
     })
 }
 
@@ -92,6 +184,14 @@ pub fn validate(cmd: Command) -> Result<Command, IpcError> {
             Err(invalid("limit must be 1 to 500"))
         }
         Command::SetSettings(s) => validate_settings(s).map(Command::SetSettings),
+        Command::SetRouterCredentials(c) => {
+            validate_credentials(c).map(Command::SetRouterCredentials)
+        }
+        Command::ApplyUpdate { path, signature }
+            if path.len() > MAX_UPDATE_PATH || signature.len() > MAX_SIGNATURE =>
+        {
+            Err(invalid("bad update request"))
+        }
         other => Ok(other),
     }
 }
@@ -206,6 +306,7 @@ mod tests {
             validate(Command::SetSettings(Settings {
                 probe_host: host.map(Into::into),
                 speedtest_every_hours: hours,
+                ..Settings::default()
             }))
         };
         let host_of = |r: Result<Command, IpcError>| match r {
@@ -228,6 +329,77 @@ mod tests {
         assert!(matches!(set(None, Some(2)), Err(IpcError::Invalid(_))));
         assert!(set(None, Some(24)).is_ok());
         assert!(set(Some(&"a".repeat(100)), Some(1)).is_ok());
+    }
+
+    #[test]
+    fn settings_values_must_be_offered_ones() {
+        let ok = |s: Settings| validate(Command::SetSettings(s)).is_ok();
+        let d = Settings::default;
+        assert!(ok(d()));
+        assert!(!ok(Settings {
+            scan_interval_secs: 1,
+            ..d()
+        }));
+        assert!(!ok(Settings {
+            raw_keep_days: 0,
+            ..d()
+        }));
+        assert!(!ok(Settings {
+            hourly_keep_days: 7,
+            ..d()
+        }));
+    }
+
+    #[test]
+    fn router_credentials_rules() {
+        use lanhawk_core::SnmpAuth;
+        let set = |c| validate(Command::SetRouterCredentials(c));
+        let ssh = |user: &str, pass: &str, port| {
+            set(RouterCredentials::SshPassword {
+                username: user.into(),
+                password: Secret(pass.into()),
+                port,
+            })
+        };
+        // The user name is trimmed, the password is not.
+        assert_eq!(
+            ssh(" root ", " p w ", 22),
+            Ok(Command::SetRouterCredentials(
+                RouterCredentials::SshPassword {
+                    username: "root".into(),
+                    password: Secret(" p w ".into()),
+                    port: 22,
+                }
+            ))
+        );
+        assert!(ssh("root", "", 22).is_ok());
+        let long = "x".repeat(257);
+        for (user, pass, port) in [
+            ("", "p", 22),
+            ("a\nb", "p", 22),
+            ("root", "p", 0),
+            ("root", long.as_str(), 22),
+            ("root", "a\0b", 22),
+        ] {
+            assert!(ssh(user, pass, port).is_err(), "{user:?} {port}");
+        }
+        assert!(
+            set(RouterCredentials::SnmpCommunity {
+                community: Secret("".into())
+            })
+            .is_err()
+        );
+        let v3 = |pass: &str, privacy: Option<&str>| {
+            set(RouterCredentials::SnmpUser {
+                username: "u".into(),
+                auth: SnmpAuth::Sha1,
+                password: Secret(pass.into()),
+                privacy: privacy.map(|p| Secret(p.into())),
+            })
+        };
+        assert!(v3("12345678", None).is_ok());
+        assert!(v3("1234567", None).is_err());
+        assert!(v3("12345678", Some("short")).is_err());
     }
 
     #[test]

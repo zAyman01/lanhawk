@@ -60,19 +60,29 @@ impl Fallback {
                 apps: vec![],
                 other: ByteCounts::default(),
             }),
-            Command::UsageSeries { range } => Reply::UsageSeries(UsageSeries {
-                bucket: range.bucket(),
-                starts: vec![],
-                series: vec![],
-            }),
-            Command::UsageApp { .. } => Reply::UsagePoints(vec![]),
+            Command::UsageSeries { range } | Command::DeviceUsageSeries { range } => {
+                Reply::UsageSeries(UsageSeries {
+                    bucket: range.bucket(),
+                    starts: vec![],
+                    series: vec![],
+                })
+            }
+            Command::UsageApp { .. } | Command::DeviceUsage { .. } => Reply::UsagePoints(vec![]),
+            Command::DeviceUsageSummary { .. } => Reply::DeviceUsage(vec![]),
+            // Router logins are the service's; without it there is no adapter.
+            Command::RouterStatus => Reply::RouterStatus(Box::default()),
             Command::SetLabel { .. }
             | Command::SetPinned { .. }
             | Command::SetTrusted { .. }
             | Command::MergeDevices { .. }
             | Command::StartSpeedTest
             | Command::CancelSpeedTest
-            | Command::SetSettings(_) => return Err(NEEDS_SERVICE.to_owned()),
+            | Command::SetSettings(_)
+            | Command::SetRouterCredentials(_)
+            | Command::ClearRouterCredentials
+            | Command::GenerateRouterKey
+            | Command::DetectRouter
+            | Command::ApplyUpdate { .. } => return Err(NEEDS_SERVICE.to_owned()),
         })
     }
 }
@@ -142,6 +152,34 @@ mod tests {
             }),
             Ok(Reply::UsagePoints(vec![]))
         );
+    }
+
+    #[test]
+    fn fallback_router_commands() {
+        let f = Fallback::new();
+        let range = UsageRange::Today;
+        assert_eq!(
+            f.handle(Command::RouterStatus),
+            Ok(Reply::RouterStatus(Box::default()))
+        );
+        assert_eq!(
+            f.handle(Command::DeviceUsageSummary { range }),
+            Ok(Reply::DeviceUsage(vec![]))
+        );
+        for cmd in [
+            Command::ClearRouterCredentials,
+            Command::GenerateRouterKey,
+            Command::DetectRouter,
+            Command::SetRouterCredentials(RouterCredentials::SnmpCommunity {
+                community: Secret("x".into()),
+            }),
+            Command::ApplyUpdate {
+                path: String::new(),
+                signature: String::new(),
+            },
+        ] {
+            assert_eq!(f.handle(cmd), Err(NEEDS_SERVICE.to_owned()));
+        }
     }
 
     #[test]

@@ -42,6 +42,7 @@ mod tests {
         let want = Settings {
             probe_host: Some("router.lan".into()),
             speedtest_every_hours: Some(6),
+            ..Settings::default()
         };
         s.set_settings(&want).unwrap();
         assert_eq!(s.settings().unwrap(), want);

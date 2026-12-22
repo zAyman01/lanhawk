@@ -1,4 +1,4 @@
-//! Per-app network usage on this PC (spec 4.4).
+//! Network usage per app on this PC and per device on the LAN (spec 4.4).
 
 use crate::{RollupBucket, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 /// Reply caps that keep usage replies and events inside one IPC frame.
 pub const USAGE_APPS_MAX: usize = 500;
 pub const USAGE_TICK_MAX: usize = 200;
-/// Apps that get their own series in the stacked chart; the rest are "Other".
+pub const USAGE_DEVICES_MAX: usize = 4000;
+/// Apps or devices that get their own series in the stacked chart; the rest are "Other".
 pub const USAGE_SERIES_TOP: usize = 8;
 /// Length caps (chars) for an app's display name and path.
 pub const APP_NAME_MAX: usize = 256;
@@ -79,11 +80,11 @@ pub struct UsagePoint {
     pub bytes_out: u64,
 }
 
-/// `totals[i]` is bytes in + out at `UsageSeries::starts[i]`. `app_id` is
-/// `None` for the "Other" series.
+/// One app or device. `totals[i]` is bytes in + out at
+/// `UsageSeries::starts[i]`. `id` is `None` for the "Other" series.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AppSeries {
-    pub app_id: Option<AppId>,
+pub struct SeriesRow {
+    pub id: Option<i64>,
     pub name: String,
     pub totals: Vec<u64>,
 }
@@ -93,7 +94,16 @@ pub struct AppSeries {
 pub struct UsageSeries {
     pub bucket: RollupBucket,
     pub starts: Vec<Timestamp>,
-    pub series: Vec<AppSeries>,
+    pub series: Vec<SeriesRow>,
+}
+
+/// A part of an interval inside one local clock hour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HourSlice {
+    pub hour: Timestamp,
+    /// Start of the hour's local date.
+    pub day: Timestamp,
+    pub ms: i64,
 }
 
 /// Per-app deltas of one flush, at most `USAGE_TICK_MAX` apps.

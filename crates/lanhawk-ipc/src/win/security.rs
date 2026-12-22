@@ -2,6 +2,7 @@
 
 use std::ffi::c_void;
 use std::io;
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -139,6 +140,13 @@ unsafe fn process_user_sid(process: HANDLE) -> io::Result<String> {
         let _ = CloseHandle(token);
         sid
     }
+}
+
+/// String SID of the user a token belongs to.
+pub fn token_sid(token: &OwnedHandle) -> io::Result<String> {
+    // SAFETY: an owned handle stays valid for the call; a handle of another
+    // kind only makes the query fail.
+    unsafe { token_user_sid(HANDLE(token.as_raw_handle())) }
 }
 
 /// # Safety

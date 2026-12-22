@@ -8,6 +8,8 @@ import type { Device } from "../types";
 import { Badge, OnlineDot } from "./DeviceList";
 import { MergeDialog } from "./MergeDialog";
 import { PresenceTimeline } from "./PresenceTimeline";
+import { HistoryOf } from "./UsageDetail";
+import { useRouter } from "../router";
 
 const LABEL_MAX = 64;
 
@@ -25,6 +27,7 @@ export function DeviceDetail({
   const [label, setLabel] = useState(device.label ?? "");
   const [error, setError] = useState<string | null>(null);
   const [merging, setMerging] = useState(false);
+  const traffic = useRouter()?.capabilities.client_traffic ?? false;
 
   // Follow edits that arrive from elsewhere (events), and device switches.
   useEffect(() => setLabel(device.label ?? ""), [device.id, device.label]);
@@ -128,6 +131,13 @@ export function DeviceDetail({
         <h3 className="text-sm font-medium">Last 7 days</h3>
         <PresenceTimeline deviceId={device.id} version={`${device.online}-${device.last_seen}`} />
       </section>
+
+      {traffic && (
+        <section aria-label="Data use" className="flex flex-col gap-2">
+          <h3 className="text-sm font-medium">Data use, last 7 days</h3>
+          <HistoryOf kind="device" id={device.id} name={displayName(device)} range="week" height={120} />
+        </section>
+      )}
 
       <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-sm">
         <Row k="IP" v={device.ip ?? "—"} />
