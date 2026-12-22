@@ -66,6 +66,21 @@ CREATE TABLE usage_daily (
   bytes_in INTEGER NOT NULL, bytes_out INTEGER NOT NULL, PRIMARY KEY (day, app)
 );
 "#,
+    r#"
+CREATE TABLE usage_device_hourly (
+  hour INTEGER NOT NULL, device INTEGER NOT NULL REFERENCES devices(id),
+  bytes_in INTEGER NOT NULL, bytes_out INTEGER NOT NULL, PRIMARY KEY (hour, device)
+);
+CREATE TABLE usage_device_daily (
+  day INTEGER NOT NULL, device INTEGER NOT NULL REFERENCES devices(id),
+  bytes_in INTEGER NOT NULL, bytes_out INTEGER NOT NULL, PRIMARY KEY (day, device)
+);
+CREATE TABLE router_counters (
+  router TEXT NOT NULL, mac TEXT NOT NULL,
+  rx INTEGER NOT NULL, tx INTEGER NOT NULL, PRIMARY KEY (router, mac)
+);
+CREATE TABLE router_polls (router TEXT PRIMARY KEY, at INTEGER NOT NULL);
+"#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
@@ -83,30 +98,55 @@ pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
 mod tests {
     use super::*;
 
+    /// A database file at schema `version`.
+    fn open_at(path: &std::path::Path, version: usize) -> Connection {
+        let mut conn = Connection::open(path).unwrap();
+        for (i, sql) in MIGRATIONS.iter().take(version).enumerate() {
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch(sql).unwrap();
+            tx.pragma_update(None, "user_version", (i + 1) as i64)
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        conn
+    }
+
     #[test]
-    fn migration_3_from_2() {
+    fn upgrade_from_2_keeps_samples() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("v2.db");
-        {
-            let mut conn = Connection::open(&path).unwrap();
-            for (i, sql) in MIGRATIONS.iter().take(2).enumerate() {
-                let tx = conn.transaction().unwrap();
-                tx.execute_batch(sql).unwrap();
-                tx.pragma_update(None, "user_version", (i + 1) as i64)
-                    .unwrap();
-                tx.commit().unwrap();
-            }
-            conn.execute(
+        open_at(&path, 2)
+            .execute(
                 "INSERT INTO samples (ts, target, kind, ms) VALUES (1, 'gateway', 'ping', 2.0)",
                 [],
             )
             .unwrap();
-        }
         let s = crate::Store::open(&path).unwrap();
-        assert_eq!(s.schema_version().unwrap(), 3);
+        assert_eq!(s.schema_version().unwrap() as usize, MIGRATIONS.len());
         let kept = s
             .samples(lanhawk_core::Timestamp(0), lanhawk_core::Timestamp(10))
             .unwrap();
         assert_eq!(kept.len(), 1);
+    }
+
+    #[test]
+    fn migration_4_from_3() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v3.db");
+        open_at(&path, 3)
+            .execute_batch(
+                "INSERT INTO apps (id, key, name) VALUES (1, 'a', 'A'); \
+                 INSERT INTO usage_daily VALUES (0, 1, 5, 6);",
+            )
+            .unwrap();
+        let s = crate::Store::open(&path).unwrap();
+        assert_eq!(s.schema_version().unwrap(), 4);
+        let (apps, _) = s.usage_summary(lanhawk_core::Timestamp(0)).unwrap();
+        assert_eq!((apps[0].bytes_in, apps[0].bytes_out), (5, 6));
+        assert!(
+            s.device_usage_summary(lanhawk_core::Timestamp(0))
+                .unwrap()
+                .is_empty()
+        );
     }
 }

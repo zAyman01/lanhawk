@@ -10,7 +10,7 @@ use std::path::Path;
 
 pub use alerts::UNSHOWN_ALERTS_MAX;
 pub use presence::Interval;
-pub use rollups::{HOURLY_KEEP_MS, RAW_KEEP_MS};
+pub use router::DeviceHour;
 
 /// Stores a unit enum as its serde (snake_case) name.
 pub(crate) fn enum_to_sql<T: serde::Serialize>(v: &T) -> String {
@@ -77,6 +77,7 @@ mod alerts;
 mod mutations;
 mod registry;
 mod rollups;
+mod router;
 mod samples;
 mod settings;
 mod speedtests;

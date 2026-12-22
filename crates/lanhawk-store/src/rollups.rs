@@ -6,11 +6,8 @@ use rusqlite::params;
 
 const HOUR_MS: i64 = 3_600_000;
 const DAY_MS: i64 = 86_400_000;
-/// Raw samples are kept this long.
-pub const RAW_KEEP_MS: i64 = 7 * DAY_MS;
-/// Hourly rollups are kept this long; daily rollups forever.
-pub const HOURLY_KEEP_MS: i64 = 90 * DAY_MS;
-/// Recomputed on every run, so a late or repeated run is harmless.
+/// Recomputed on every run, so a repeated run is harmless. After a longer
+/// pause the redo starts at the last rollup instead.
 const HOURLY_REDO_MS: i64 = 48 * HOUR_MS;
 const DAILY_REDO_MS: i64 = 3 * DAY_MS;
 
@@ -19,17 +16,23 @@ fn floor(ts: i64, bucket: i64) -> i64 {
 }
 
 impl Store {
-    /// Rolls complete UTC hours and days up, then prunes old raw and hourly rows.
+    /// Rolls complete UTC hours and days up, then prunes raw and hourly rows
+    /// older than the settings keep. Daily rows are kept forever.
     pub fn rollup_and_prune(&mut self, now: Timestamp) -> Result<(), StoreError> {
         let hour0 = floor(now.0, HOUR_MS);
         let day0 = floor(now.0, DAY_MS);
+        let keep = self.settings()?;
+        // Whole buckets only: a redo must never see half an hour or half a day.
+        let raw_cut = floor(now.0 - i64::from(keep.raw_keep_days) * DAY_MS, HOUR_MS);
+        let hourly_cut = floor(now.0 - i64::from(keep.hourly_keep_days) * DAY_MS, DAY_MS);
         let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT OR REPLACE INTO samples_hourly \
              (start, target, kind, count, lost, avg_ms, min_ms, max_ms, avg_jitter_ms) \
              SELECT (ts / ?3) * ?3, target, kind, COUNT(*), SUM(ms IS NULL), \
                     AVG(ms), MIN(ms), MAX(ms), AVG(jitter_ms) \
-             FROM samples WHERE ts >= ?1 AND ts < ?2 \
+             FROM samples WHERE ts < ?2 AND \
+                   ts >= min(?1, (SELECT coalesce(max(start), 0) FROM samples_hourly)) \
              GROUP BY ts / ?3, target, kind",
             params![hour0 - HOURLY_REDO_MS, hour0, HOUR_MS],
         )?;
@@ -43,19 +46,22 @@ impl Store {
                     MIN(min_ms), MAX(max_ms), \
                     SUM(avg_jitter_ms * (count - lost)) \
                       / NULLIF(SUM(CASE WHEN avg_jitter_ms IS NULL THEN 0 ELSE count - lost END), 0) \
-             FROM samples_hourly WHERE start >= ?1 AND start < ?2 \
+             FROM samples_hourly WHERE start < ?2 AND \
+                   start >= min(?1, (SELECT coalesce(max(start), 0) FROM samples_daily)) \
              GROUP BY start / ?3, target, kind",
             params![day0 - DAILY_REDO_MS, day0, DAY_MS],
         )?;
-        tx.execute("DELETE FROM samples WHERE ts < ?1", [now.0 - RAW_KEEP_MS])?;
-        tx.execute(
-            "DELETE FROM samples_hourly WHERE start < ?1",
-            [now.0 - HOURLY_KEEP_MS],
-        )?;
-        tx.execute(
-            "DELETE FROM usage_hourly WHERE hour < ?1",
-            [now.0 - HOURLY_KEEP_MS],
-        )?;
+        for (sql, cut) in [
+            ("DELETE FROM samples WHERE ts < ?1", raw_cut),
+            ("DELETE FROM samples_hourly WHERE start < ?1", hourly_cut),
+            ("DELETE FROM usage_hourly WHERE hour < ?1", hourly_cut),
+            (
+                "DELETE FROM usage_device_hourly WHERE hour < ?1",
+                hourly_cut,
+            ),
+        ] {
+            tx.execute(sql, [cut])?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -101,7 +107,7 @@ impl Store {
 mod tests {
     use crate::Store;
     use crate::samples::tests::ping;
-    use lanhawk_core::{ROLLUPS_REPLY_MAX, RollupBucket, SampleKind, Timestamp};
+    use lanhawk_core::{ROLLUPS_REPLY_MAX, RollupBucket, SampleKind, Settings, Timestamp};
 
     const H: i64 = 3_600_000;
     const D: i64 = 86_400_000;
@@ -211,6 +217,33 @@ mod tests {
             .unwrap();
         let starts: Vec<_> = hourly.iter().map(|r| r.start).collect();
         assert_eq!(starts, vec![Timestamp(now - 89 * D)]);
+    }
+
+    #[test]
+    fn retention_follows_settings() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.set_settings(&Settings {
+            raw_keep_days: 1,
+            hourly_keep_days: 30,
+            ..Settings::default()
+        })
+        .unwrap();
+        let now = 100 * D;
+        let at = |t: i64| ping(t, "gateway", Some(1.0));
+        s.insert_samples(&[
+            at(now - 40 * D),
+            at(now - 20 * D),
+            at(now - 2 * D),
+            at(now - H),
+        ])
+        .unwrap();
+        s.rollup_and_prune(Timestamp(now)).unwrap();
+        let raw = s.samples(Timestamp(0), Timestamp(now)).unwrap();
+        assert_eq!(raw.len(), 1);
+        // The PC was off for weeks: what it had measured is rolled up first.
+        let count = |b| s.rollups(b, Timestamp(0), Timestamp(now)).unwrap().len();
+        assert_eq!(count(RollupBucket::Hour), 3);
+        assert_eq!(count(RollupBucket::Day), 4);
     }
 
     #[test]

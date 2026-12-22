@@ -3,7 +3,7 @@
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use jiff::{Span, ZonedDateTime};
-use lanhawk_core::{Timestamp, UsageRange};
+use lanhawk_core::{HourSlice, Timestamp, UsageRange};
 
 /// Start of the local clock hour containing `t`.
 pub fn hour_start(t: &ZonedDateTime) -> Timestamp {
@@ -43,6 +43,38 @@ pub fn range_start(now: &ZonedDateTime, range: UsageRange) -> Timestamp {
         .checked_sub(Span::new().days(back))
         .unwrap_or(now.date());
     midnight(now.time_zone(), date)
+}
+
+/// The local clock hours between two instants, oldest first. At least one
+/// slice, even for an empty interval.
+pub fn split_hours(from: Timestamp, to: &ZonedDateTime) -> Vec<HourSlice> {
+    const HOUR_MS: i64 = 3_600_000;
+    let end = to.timestamp().as_millisecond();
+    let mut out = Vec::new();
+    let mut at = from.0;
+    while at < end {
+        let Ok(t) = jiff::Timestamp::from_millisecond(at) else {
+            break;
+        };
+        let t = t.to_zoned_datetime(to.time_zone().clone());
+        let hour = hour_start(&t);
+        // Always later than `at`: the hour started less than an hour ago.
+        let next = (hour.0 + HOUR_MS).min(end);
+        out.push(HourSlice {
+            hour,
+            day: day_start(&t),
+            ms: next - at,
+        });
+        at = next;
+    }
+    if out.is_empty() {
+        out.push(HourSlice {
+            hour: hour_start(to),
+            day: day_start(to),
+            ms: 0,
+        });
+    }
+    out
 }
 
 #[cfg(test)]
@@ -102,5 +134,29 @@ mod tests {
             .to_zoned_datetime(tz)
             .unwrap();
         assert_eq!(day_start(&t), ms("2026-09-06T01:00:00-03:00"));
+    }
+
+    #[test]
+    fn split_hours_across_midnight() {
+        // 23:30 to 01:15 local, UTC+5:30.
+        let to = at(19_800, 2026, 11, 24, 1, 15, 0);
+        let from = Timestamp(to.timestamp().as_millisecond() - 105 * 60_000);
+        let s = split_hours(from, &to);
+        let mins: Vec<_> = s.iter().map(|x| x.ms / 60_000).collect();
+        assert_eq!(mins, [30, 60, 15]);
+        assert_eq!(s[0].day, ms("2026-11-22T18:30:00Z"));
+        assert_eq!(s[1].hour, s[1].day);
+        assert_eq!(s[2].day, s[1].day);
+    }
+
+    #[test]
+    fn split_hours_never_empty() {
+        let to = at(0, 2026, 11, 24, 1, 15, 0);
+        let now = Timestamp(to.timestamp().as_millisecond());
+        for from in [now, Timestamp(now.0 + 5)] {
+            let s = split_hours(from, &to);
+            assert_eq!((s.len(), s[0].ms), (1, 0));
+            assert_eq!(s[0].hour, hour_start(&to));
+        }
     }
 }

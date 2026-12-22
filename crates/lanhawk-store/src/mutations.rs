@@ -59,6 +59,7 @@ impl Store {
             "UPDATE alerts SET device = ?2 WHERE device = ?1",
             params![from.0, into.0],
         )?;
+        crate::usage::move_device_usage(&tx, from, into)?;
         tx.execute(
             "UPDATE devices SET label = coalesce(label, ?2), hostname = coalesce(hostname, ?3), \
              trusted = trusted OR ?4, pinned = pinned OR ?5, \

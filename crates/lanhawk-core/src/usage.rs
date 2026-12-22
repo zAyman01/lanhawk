@@ -97,6 +97,15 @@ pub struct UsageSeries {
     pub series: Vec<SeriesRow>,
 }
 
+/// A part of an interval inside one local clock hour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HourSlice {
+    pub hour: Timestamp,
+    /// Start of the hour's local date.
+    pub day: Timestamp,
+    pub ms: i64,
+}
+
 /// Per-app deltas of one flush, at most `USAGE_TICK_MAX` apps.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageTick {

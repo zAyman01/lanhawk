@@ -188,8 +188,11 @@ pub struct DeviceUsage {
 /// Per-device deltas for one local hour.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceUsageTick {
-    /// An instant inside the hour these bytes belong to.
+    /// When the router was read.
     pub at: Timestamp,
+    /// Start of the local hour the bytes belong to. A long gap between two
+    /// reads yields one tick per hour, all with the same `at`.
+    pub hour: Timestamp,
     pub devices: Vec<DeviceUsage>,
 }
 
