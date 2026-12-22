@@ -44,10 +44,18 @@ test("stale samples are ignored", () => {
 
 test("a clean connection scores 100 and loss lowers it", () => {
   assert.equal(health(series(ping("1.1.1.1", 1000, 10)), NOW)?.score, 100);
-  const lossy = health(series(ping("1.1.1.1", 1000, 10, { loss: 0.1 })), NOW);
+  const lossy = health(
+    series(ping("1.1.1.1", 30_000, null), ping("1.1.1.1", 20_000, null), ping("1.1.1.1", 1000, 10, { loss: 0.1 })),
+    NOW,
+  );
   assert.equal(lossy?.score, 40);
   assert.equal(lossy?.reason, "Packet loss");
   assert.equal(lossy?.tone, "bad");
+});
+
+test("one lost ping in a minute does not lower the score", () => {
+  const s = series(ping("1.1.1.1", 20_000, null), ping("1.1.1.1", 1000, 10, { loss: 1 / 6 }));
+  assert.equal(health(s, NOW)?.score, 100);
 });
 
 test("sparkline breaks where a probe was lost", () => {

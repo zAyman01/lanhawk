@@ -56,6 +56,14 @@ function penalty(value: number | null, from: number, to: number, max: number): n
   return Math.min(1, Math.max(0, (value - from) / (to - from))) * max;
 }
 
+/** Loss of `host` over the helper's 60 s window. Idle probing sends only about
+ * six pings in that time, so one miss would read as 17%: it takes two. */
+function steadyLoss(s: Series, host: Sample, now: number): number | null {
+  const pings = s.get(`ping:${host.target}`) ?? [];
+  const missed = pings.filter((x) => x.ts > now - 60_000 && x.ms === null).length;
+  return missed >= 2 ? host.loss : 0;
+}
+
 /** Null until there are samples. */
 export function health(s: Series, now = Date.now()): Health | null {
   const state = internetState(s, now);
@@ -66,7 +74,7 @@ export function health(s: Series, now = Date.now()): Health | null {
   if (!net) return null;
   const dns = last(fresh(s, "dns", "system", now));
   const costs: [string, number][] = [
-    ["Packet loss", penalty(net.loss, 0, 0.1, 60)],
+    ["Packet loss", penalty(steadyLoss(s, net, now), 0, 0.1, 60)],
     ["High latency", penalty(net.ms, 40, 200, 25)],
     ["Unsteady latency", penalty(net.jitter_ms, 8, 60, 15)],
     ["Slow DNS", dns ? (dns.ms === null ? 15 : penalty(dns.ms, 80, 400, 10)) : 0],
