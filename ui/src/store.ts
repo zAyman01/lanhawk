@@ -50,6 +50,8 @@ export function applyEvent(map: Map<number, Device>, e: LanEvent): boolean {
     case "speed_test_progress":
     case "speed_test_done":
     case "usage_tick":
+    case "device_usage_tick":
+    case "router_status":
       return false;
   }
 }

@@ -4,14 +4,18 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   Device,
+  DeviceUsage,
   HelperState,
   LanEvent,
   PresenceInterval,
   RollupBucket,
+  RouterCredentials,
+  RouterStatus,
   Sample,
   SampleRollup,
   Settings,
   SpeedTest,
+  UpdateStatus,
   UsagePoint,
   UsageRange,
   UsageSeries,
@@ -43,6 +47,21 @@ export const api = {
   usageSummary: (range: UsageRange) => invoke<UsageSummary>("usage_summary", { range }),
   usageSeries: (range: UsageRange) => invoke<UsageSeries>("usage_series", { range }),
   usageApp: (app: number, range: UsageRange) => invoke<UsagePoint[]>("usage_app", { app, range }),
+  deviceUsageSummary: (range: UsageRange) => invoke<DeviceUsage[]>("device_usage_summary", { range }),
+  deviceUsageSeries: (range: UsageRange) => invoke<UsageSeries>("device_usage_series", { range }),
+  deviceUsage: (device: number, range: UsageRange) =>
+    invoke<UsagePoint[]>("device_usage", { device, range }),
+  routerStatus: () => invoke<RouterStatus>("router_status"),
+  setRouterCredentials: (credentials: RouterCredentials) =>
+    invoke<void>("set_router_credentials", { credentials }),
+  clearRouterCredentials: () => invoke<void>("clear_router_credentials"),
+  generateRouterKey: () => invoke<string>("generate_router_key"),
+  detectRouter: () => invoke<void>("detect_router"),
+  getAutostart: () => invoke<boolean>("get_autostart"),
+  setAutostart: (on: boolean) => invoke<void>("set_autostart", { on }),
+  updateStatus: () => invoke<UpdateStatus>("update_status"),
+  checkUpdate: () => invoke<void>("check_update"),
+  installUpdate: () => invoke<void>("install_update"),
   appIcon,
 };
 
@@ -76,6 +95,10 @@ export function onHelperState(cb: (s: HelperState) => void): Promise<UnlistenFn>
 
 export function onWifi(cb: (s: WifiStatus) => void): Promise<UnlistenFn> {
   return listen<WifiStatus>("lanhawk://wifi", (e) => cb(e.payload));
+}
+
+export function onUpdate(cb: (s: UpdateStatus) => void): Promise<UnlistenFn> {
+  return listen<UpdateStatus>("lanhawk://update", (e) => cb(e.payload));
 }
 
 /** Command errors arrive as plain strings. */

@@ -2,21 +2,30 @@ import { useMemo, useState } from "react";
 import { motion } from "framer-motion";
 import { ArrowDown, ArrowUp } from "lucide-react";
 import { bytes } from "../format";
-import type { AppUsage, ByteCounts } from "../types";
-import { AppIcon } from "./AppIcon";
+import type { ByteCounts } from "../types";
+import { total } from "../usageMath";
+
+/** One app or device. */
+export interface UsageRow {
+  id: number;
+  name: string;
+  icon: React.ReactNode;
+  /** Shown on hover, e.g. the app's path. */
+  hint?: string;
+  bytes_in: number;
+  bytes_out: number;
+}
 
 type SortKey = "name" | "in" | "out" | "total";
 
-const total = (a: { bytes_in: number; bytes_out: number }) => a.bytes_in + a.bytes_out;
-
 const COLUMNS: readonly { key: SortKey; label: string; numeric: boolean }[] = [
-  { key: "name", label: "App", numeric: false },
+  { key: "name", label: "", numeric: false },
   { key: "in", label: "Down", numeric: true },
   { key: "out", label: "Up", numeric: true },
   { key: "total", label: "Total", numeric: true },
 ];
 
-function value(a: AppUsage, key: SortKey): number | string {
+function value(a: UsageRow, key: SortKey): number | string {
   switch (key) {
     case "name":
       return a.name.toLowerCase();
@@ -30,25 +39,39 @@ function value(a: AppUsage, key: SortKey): number | string {
 }
 
 interface Props {
-  apps: AppUsage[];
-  other: ByteCounts;
+  rows: UsageRow[];
+  /** Heading of the name column. */
+  nameLabel: string;
+  /** What the table left out; no row when zero. */
+  other?: ByteCounts;
+  otherLabel?: string;
+  /** Prefix of the shared-element ids. */
+  layoutPrefix: string;
   selectedId: number | null;
   onOpen: (id: number) => void;
 }
 
-/** Sortable app table; a row opens the app's detail. */
-export function AppList({ apps, other, selectedId, onOpen }: Props) {
+/** Sortable usage table; a row opens its detail. */
+export function UsageTable({
+  rows: all,
+  nameLabel,
+  other = { bytes_in: 0, bytes_out: 0 },
+  otherLabel = "Other",
+  layoutPrefix,
+  selectedId,
+  onOpen,
+}: Props) {
   const [sort, setSort] = useState<{ key: SortKey; desc: boolean }>({ key: "total", desc: true });
-  const grand = apps.reduce((a, x) => a + total(x), 0) + total(other);
+  const grand = all.reduce((a, x) => a + total(x), 0) + total(other);
 
   const rows = useMemo(() => {
     const dir = sort.desc ? -1 : 1;
-    return [...apps].sort((a, b) => {
+    return [...all].sort((a, b) => {
       const x = value(a, sort.key);
       const y = value(b, sort.key);
       return (x < y ? -1 : x > y ? 1 : 0) * dir || a.name.localeCompare(b.name);
     });
-  }, [apps, sort]);
+  }, [all, sort]);
 
   const toggle = (key: SortKey) =>
     setSort((s) => (s.key === key ? { key, desc: !s.desc } : { key, desc: key !== "name" }));
@@ -70,7 +93,7 @@ export function AppList({ apps, other, selectedId, onOpen }: Props) {
                   onClick={() => toggle(c.key)}
                   className="inline-flex items-center gap-1 hover:text-fg"
                 >
-                  {c.label}
+                  {c.label || nameLabel}
                   {sort.key === c.key &&
                     (sort.desc ? <ArrowDown size={12} aria-hidden /> : <ArrowUp size={12} aria-hidden />)}
                 </button>
@@ -86,28 +109,36 @@ export function AppList({ apps, other, selectedId, onOpen }: Props) {
             const share = grand > 0 ? total(a) / grand : 0;
             return (
               <motion.tr
-                key={a.app_id}
+                key={a.id}
                 initial={{ opacity: 0, y: 4 }}
                 animate={{ opacity: 1, y: 0 }}
                 transition={{ delay: Math.min(i, 12) * 0.02 }}
                 tabIndex={0}
-                aria-selected={selectedId === a.app_id}
-                onClick={() => onOpen(a.app_id)}
+                aria-selected={selectedId === a.id}
+                onClick={() => onOpen(a.id)}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" || e.key === " ") {
                     e.preventDefault();
-                    onOpen(a.app_id);
+                    onOpen(a.id);
                   }
                 }}
-                className={`cursor-pointer border-b border-line last:border-0 outline-none hover:bg-surface-2 focus-visible:bg-surface-2 focus-visible:ring-2 focus-visible:ring-accent ${selectedId === a.app_id ? "bg-surface-2" : ""}`}
+                className={`relative cursor-pointer border-b border-line last:border-0 outline-none hover:bg-surface-2 focus-visible:bg-surface-2 focus-visible:ring-2 focus-visible:ring-accent ${selectedId === a.id ? "bg-surface-2" : ""}`}
               >
                 <td className="px-4 py-2">
-                  <motion.div layoutId={`app-${a.app_id}`} className="flex min-w-0 items-center gap-3">
-                    <AppIcon path={a.path} />
-                    <span className="truncate" title={a.path ?? undefined}>
+                  {/* Shared element with the detail panel, as in DeviceList. */}
+                  {selectedId !== a.id && (
+                    <motion.div
+                      layoutId={`${layoutPrefix}-${a.id}`}
+                      className="pointer-events-none absolute inset-0"
+                      aria-hidden
+                    />
+                  )}
+                  <div className="flex min-w-0 items-center gap-3">
+                    {a.icon}
+                    <span className="truncate" title={a.hint}>
                       {a.name}
                     </span>
-                  </motion.div>
+                  </div>
                 </td>
                 <td className="px-4 py-2 text-right tabular-nums">{bytes(a.bytes_in)}</td>
                 <td className="px-4 py-2 text-right tabular-nums">{bytes(a.bytes_out)}</td>
@@ -122,7 +153,7 @@ export function AppList({ apps, other, selectedId, onOpen }: Props) {
           })}
           {total(other) > 0 && (
             <tr className="text-muted">
-              <td className="px-4 py-2">Other apps</td>
+              <td className="px-4 py-2">{otherLabel}</td>
               <td className="px-4 py-2 text-right tabular-nums">{bytes(other.bytes_in)}</td>
               <td className="px-4 py-2 text-right tabular-nums">{bytes(other.bytes_out)}</td>
               <td className="px-4 py-2 text-right tabular-nums">{bytes(total(other))}</td>

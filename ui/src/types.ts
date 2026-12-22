@@ -51,7 +51,9 @@ export type LanEvent =
   | { type: "sample"; data: Sample }
   | { type: "speed_test_progress"; data: SpeedTestProgress }
   | { type: "speed_test_done"; data: SpeedTestOutcome }
-  | { type: "usage_tick"; data: UsageTick };
+  | { type: "usage_tick"; data: UsageTick }
+  | { type: "device_usage_tick"; data: DeviceUsageTick }
+  | { type: "router_status"; data: RouterStatus };
 
 export type FallbackReason =
   | { type: "not_running" }
@@ -130,6 +132,14 @@ export type SpeedTestOutcome =
 export interface Settings {
   probe_host: string | null;
   speedtest_every_hours: number | null;
+  scan_interval_secs: number;
+  raw_keep_days: number;
+  hourly_keep_days: number;
+  /** null picks the adapter automatically. */
+  router_adapter: AdapterKind | null;
+  notify_new_device: boolean;
+  notify_untrusted: boolean;
+  check_updates: boolean;
 }
 
 // Wi-Fi (lanhawk-wifi).
@@ -177,7 +187,7 @@ export type WifiStatus =
   | { type: "location_denied" }
   | { type: "error"; data: string };
 
-// Per-app usage (crates/lanhawk-core/src/usage.rs). Bytes are u64 on the
+// Usage by app and by device (crates/lanhawk-core/src/usage.rs). Bytes are u64 on the
 // Rust side; JS numbers are exact up to 9 PB.
 
 export type UsageRange = "today" | "week" | "month";
@@ -208,9 +218,9 @@ export interface UsagePoint {
   bytes_out: number;
 }
 
-export interface AppSeries {
-  /** null for the "Other" series. */
-  app_id: number | null;
+export interface SeriesRow {
+  /** App or device id; null for the "Other" series. */
+  id: number | null;
   name: string;
   /** Bytes in + out at each of `UsageSeries.starts`. */
   totals: number[];
@@ -219,7 +229,7 @@ export interface AppSeries {
 export interface UsageSeries {
   bucket: RollupBucket;
   starts: number[];
-  series: AppSeries[];
+  series: SeriesRow[];
 }
 
 export interface UsageTick {
@@ -228,4 +238,91 @@ export interface UsageTick {
   collecting: boolean;
   apps: AppUsage[];
   other: ByteCounts;
+}
+
+// Router (crates/lanhawk-core/src/router.rs).
+
+export type AdapterKind = "openwrt" | "snmp" | "upnp_igd" | "passive";
+
+export interface Capabilities {
+  list_clients: boolean;
+  client_traffic: boolean;
+  wan_totals: boolean;
+  read_config: boolean;
+  write_config: boolean;
+  reboot: boolean;
+}
+
+export type SnmpAuth = "sha1" | "sha256";
+
+/** Sent once to the helper; it never sends a login back. */
+export type RouterCredentials =
+  | { type: "ssh_password"; data: { username: string; password: string; port: number } }
+  | { type: "ssh_key"; data: { username: string; port: number } }
+  | { type: "snmp_community"; data: { community: string } }
+  | {
+      type: "snmp_user";
+      data: { username: string; auth: SnmpAuth; password: string; privacy: string | null };
+    };
+
+export interface DetectedAdapter {
+  kind: AdapterKind;
+  confidence: number;
+  needs_credentials: boolean;
+  detail: string | null;
+}
+
+export type RouterHint = "add_login" | "install_nlbwmon";
+
+export interface WanRate {
+  down_bps: number;
+  up_bps: number;
+}
+
+export interface RouterStatus {
+  gateway: string | null;
+  checking: boolean;
+  adapter: AdapterKind;
+  capabilities: Capabilities;
+  detected: DetectedAdapter[];
+  /** The adapter the saved login belongs to. */
+  login: AdapterKind | null;
+  model: string | null;
+  clients: number | null;
+  wan: WanRate | null;
+  hint: RouterHint | null;
+  error: string | null;
+  polled_at: number | null;
+}
+
+export interface DeviceUsage {
+  device_id: number;
+  bytes_in: number;
+  bytes_out: number;
+}
+
+export interface DeviceUsageTick {
+  /** When the router was read. */
+  at: number;
+  /** Start of the local hour the bytes belong to. */
+  hour: number;
+  devices: DeviceUsage[];
+}
+
+// Updates (crates/lanhawk-app/src/update.rs).
+
+export type UpdateState =
+  | { type: "off" }
+  | { type: "idle" }
+  | { type: "checking" }
+  | { type: "up_to_date" }
+  | { type: "available"; data: { version: string } }
+  | { type: "downloading"; data: { version: string; fraction: number | null } }
+  | { type: "installing"; data: { version: string } }
+  | { type: "failed"; data: { reason: string } };
+
+export interface UpdateStatus {
+  /** This build's version. */
+  current: string;
+  state: UpdateState;
 }

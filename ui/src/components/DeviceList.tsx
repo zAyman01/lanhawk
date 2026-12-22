@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState, type KeyboardEvent } from "react";
-import { motion, useReducedMotion } from "framer-motion";
+import { motion, useReducedMotionConfig } from "framer-motion";
 import { ArrowDown, ArrowUp, Pin } from "lucide-react";
 import type { Device } from "../types";
 import { displayName } from "../store";
@@ -49,7 +49,7 @@ export function DeviceList({
   });
   const [focusIdx, setFocusIdx] = useState(0);
   const rows = useRef<(HTMLTableRowElement | null)[]>([]);
-  const reduce = useReducedMotion();
+  const reduce = useReducedMotionConfig();
   const now = Date.now();
 
   const sorted = useMemo(() => {

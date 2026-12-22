@@ -9,7 +9,7 @@ interface Props {
 export function NavRail({ active, onSelect }: Props) {
   return (
     <nav aria-label="Main" className="flex w-20 shrink-0 flex-col items-center gap-1 border-r border-line bg-surface py-4">
-      <div className="mb-4 grid size-10 place-items-center rounded-xl bg-accent/15 font-bold text-accent" aria-hidden>
+      <div className="mb-4 grid size-10 place-items-center rounded-xl bg-accent/10 font-bold text-accent" aria-hidden>
         L
       </div>
       {pages.map(({ id, label, icon: Icon }) => {
