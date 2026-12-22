@@ -5,6 +5,7 @@ use lanhawk_core::Mac;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Semaphore;
 use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
@@ -111,6 +112,10 @@ unsafe fn sockaddr_v4(sa: &SOCKET_ADDRESS) -> Option<Ipv4Addr> {
     }
 }
 
+/// Pause between two requests. Windows timers round it up to about 15 ms, so
+/// a /24 takes about 4 s to send.
+const ARP_SPACING: Duration = Duration::from_millis(10);
+
 /// Sends an ARP request to each target and returns the ones that answered.
 pub async fn arp_sweep(
     targets: Vec<Ipv4Addr>,
@@ -120,6 +125,9 @@ pub async fn arp_sweep(
     let permits = Arc::new(Semaphore::new(concurrency));
     let mut tasks = Vec::with_capacity(targets.len());
     for ip in targets.into_iter().filter(|ip| *ip != src) {
+        // A burst of broadcasts drowns other traffic on Wi-Fi, including our
+        // own pings, which then read as packet loss.
+        tokio::time::sleep(ARP_SPACING).await;
         let permits = permits.clone();
         tasks.push(tokio::spawn(async move {
             let _permit = permits.acquire_owned().await.ok()?;
