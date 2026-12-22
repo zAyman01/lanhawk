@@ -1,4 +1,7 @@
-use crate::{Device, DeviceId, Sample, SpeedTestOutcome, SpeedTestProgress, Timestamp, UsageTick};
+use crate::{
+    Device, DeviceId, DeviceUsageTick, RouterStatus, Sample, SpeedTestOutcome, SpeedTestProgress,
+    Timestamp, UsageTick,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -31,6 +34,8 @@ pub enum Event {
     SpeedTestProgress(SpeedTestProgress),
     SpeedTestDone(SpeedTestOutcome),
     UsageTick(UsageTick),
+    DeviceUsageTick(DeviceUsageTick),
+    RouterStatus(Box<RouterStatus>),
 }
 
 #[cfg(test)]

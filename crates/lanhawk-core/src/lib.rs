@@ -5,6 +5,7 @@ pub mod event;
 pub mod mac;
 pub mod metrics;
 pub mod registry;
+pub mod router;
 pub mod settings;
 pub mod speed;
 pub mod time;
@@ -17,13 +18,21 @@ pub use metrics::{
     PUBLIC_TARGETS, ROLLUPS_REPLY_MAX, RollupBucket, SAMPLES_REPLY_MAX, Sample, SampleKind,
     SampleRollup, TARGET_GATEWAY, TARGET_SYSTEM_DNS,
 };
-pub use settings::{PROBE_HOST_MAX, SPEEDTEST_INTERVALS, Settings};
+pub use router::{
+    AdapterKind, Capabilities, DetectedAdapter, DeviceUsage, DeviceUsageTick, ROUTER_SECRET_MAX,
+    ROUTER_USERNAME_MAX, RouterClient, RouterCredentials, RouterHint, RouterStatus,
+    SNMP_PASSWORD_MIN, Secret, SnmpAuth, TrafficCounter, WanCounters, WanRate,
+};
+pub use settings::{
+    HOURLY_KEEP_DAYS, PROBE_HOST_MAX, RAW_KEEP_DAYS, SCAN_INTERVALS, SPEEDTEST_INTERVALS, Settings,
+};
 pub use speed::{
     Grade, SpeedPhase, SpeedTest, SpeedTestOutcome, SpeedTestProgress, SpeedTrigger,
     bufferbloat_grade,
 };
 pub use time::Timestamp;
 pub use usage::{
-    APP_NAME_MAX, APP_PATH_MAX, AppId, AppSeries, AppUsage, ByteCounts, USAGE_APPS_MAX,
-    USAGE_SERIES_TOP, USAGE_TICK_MAX, UsagePoint, UsageRange, UsageSeries, UsageSummary, UsageTick,
+    APP_NAME_MAX, APP_PATH_MAX, AppId, AppUsage, ByteCounts, SeriesRow, USAGE_APPS_MAX,
+    USAGE_DEVICES_MAX, USAGE_SERIES_TOP, USAGE_TICK_MAX, UsagePoint, UsageRange, UsageSeries,
+    UsageSummary, UsageTick,
 };
