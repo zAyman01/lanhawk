@@ -38,7 +38,7 @@ Debug build: the console helper with an empty data folder, and the app inspected
 
 ## Installer
 
-`pnpm build` produced `Lanhawk_0.1.0_x64-setup.exe` (8.6 MB), unsigned and with no update key. It has not been installed on a machine.
+`pnpm build` produced `Lanhawk_0.1.0_x64-setup.exe` (8.6 MB), unsigned and with no update key. It contains the app, the uninstaller and the same helper that was built, and that helper starts. It has not been installed on a machine.
 
 `scripts/release.mjs --no-build` was run with a throwaway key, since deleted: it signed the installer and wrote `latest.json` with the right version, URL and signature, and the signed comment names the installer the way the helper expects. Without a key in `update-key.pub` the script refuses to run.
 

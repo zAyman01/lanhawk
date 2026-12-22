@@ -2,6 +2,10 @@
 
 A release is one NSIS installer plus `latest.json`, both attached to a GitHub release. Installed copies read `latest.json` from the newest release, download the installer, and the helper installs it without a UAC prompt.
 
+## v0.1.0
+
+The first release went out before the steps below were done, in a private repository. It was built with `pnpm build`, is unsigned, and has no `latest.json`. Its copies have no update key, so they can never update themselves: the next version has to be installed by hand over them.
+
 ## Once, before the first public release
 
 1. **Update key.** Create it and keep the private half offline, with a backup. Losing it means installed copies can never update again; leaking it lets someone else ship updates to every user.
@@ -15,6 +19,8 @@ A release is one NSIS installer plus `latest.json`, both attached to a GitHub re
 2. **Code-signing certificate.** Without one, SmartScreen warns about the installer. Set `bundle.windows.certificateThumbprint` or `bundle.windows.signCommand` in `crates/lanhawk-app/tauri.conf.json`. Sign `lanhawk-helper.exe` as well: `tauri build` bundles it as a resource and does not sign it.
 
 3. **Speed test terms.** Confirm that Cloudflare's terms allow its speed test endpoints in a distributed app (see the README), or switch the default server.
+
+4. **Public repository.** The app fetches `latest.json` and the installer without signing in, so updates only work once the repository is public.
 
 ## Each release
 

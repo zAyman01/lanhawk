@@ -1,6 +1,6 @@
 # Lanhawk v0.1 Spec
 
-Status: draft. Scope and decisions: [requirements.md](requirements.md).
+Status: implemented in v0.1.0. Scope and decisions: [requirements.md](requirements.md). Where a milestone plan in `superpowers/plans/` decided something else, the plan wins. [m4-m5-acceptance.md](m4-m5-acceptance.md) lists what has not been tested. v0.1.0 itself is unsigned and has updates turned off; see [release.md](release.md).
 
 ## 1. Goal and scope
 
@@ -55,7 +55,7 @@ v0.1 is the free, open-source core: a signed Windows 11 installer that gives a u
 | `lanhawk-metrics` | ICMP ping (`IcmpSendEcho`), jitter/loss, DNS timing, gateway health, speed test. |
 | `lanhawk-wifi` | Native WiFi API wrapper: current link, nearby networks, channel congestion. Used by the app only. |
 | `lanhawk-usage` | Per-app usage via ETW (`ferrisetw`), aggregated per executable. |
-| `lanhawk-router` | `AdapterFactory` and `RouterAdapter` traits, capability flags, gateway fingerprinting, adapters. |
+| `lanhawk-router` | `RouterAdapter` trait, capability flags, gateway fingerprinting, adapters. |
 | `lanhawk-store` | SQLite (`rusqlite`, WAL), forward-only migrations, rollups, retention. |
 | `lanhawk-ipc` | Versioned message protocol, typed command set, named-pipe transport. |
 | `lanhawk-helper` | Service binary: hosts collectors, scheduler, store, IPC server, update installer. |
@@ -66,26 +66,24 @@ Pro code (v0.3 agent) lands in separate `lanhawk-pro-*` crates so the core stays
 
 ### 3.2 Router adapters
 
-Probing is separate from the adapter instance, so adapters can be stored as trait objects:
+Detection is separate from the adapters, so an adapter is created only once it is chosen:
 
 ```rust
-trait AdapterFactory: Send + Sync {
-    fn id(&self) -> &'static str;
-    async fn probe(&self, gw: &GatewayInfo) -> Probe;            // confidence 0..1, needs-credentials flag
-    async fn create(&self, gw: &GatewayInfo, creds: Option<Credentials>)
-        -> Result<Box<dyn RouterAdapter>>;
-}
+async fn detect(gw: &GatewayInfo) -> Vec<DetectedAdapter>;   // most confident first, with a needs-credentials flag
+fn create(kind: AdapterKind, gateway: &GatewayInfo, login: Option<Login>)
+    -> Result<Box<dyn RouterAdapter>, RouterError>;
 
 #[async_trait]
-trait RouterAdapter: Send + Sync {
-    fn capabilities(&self) -> Capabilities;   // ListClients | ClientTraffic | ReadConfig | WriteConfig | Reboot
-    async fn list_clients(&self) -> Result<Vec<Client>>;
-    async fn client_traffic(&self) -> Result<Vec<TrafficCounter>>;   // cumulative counters; store computes deltas
-    async fn wan_totals(&self) -> Result<Option<WanCounters>>;
+trait RouterAdapter: Send {
+    fn kind(&self) -> AdapterKind;
+    async fn poll(&mut self) -> Result<RouterReading, RouterError>;   // clients, cumulative traffic counters, WAN totals
+    fn host_key(&self) -> Option<String>;                             // SSH host key to pin
 }
 ```
 
-- At startup and on network change: fingerprint the gateway (HTTP banner, UPnP device description, SNMP `sysDescr`, SSH banner, OUI), run every factory's `probe`, pick the highest confidence. Manual override in Settings.
+`RouterReading::capabilities()` follows from which parts the router returned.
+
+- At startup and on network change: fingerprint the gateway (web interface start page, UPnP device description, SNMP `sysDescr`, SSH banner), then use the adapter with a saved login, or else the most confident one that needs none. Manual override in Settings.
 - The UI renders features from `capabilities()`; unsupported features are hidden, not greyed out with errors.
 - Write capabilities exist in the flags but no adapter implements them until v0.3.
 
@@ -205,7 +203,7 @@ Quality bar: smooth, intentional, never janky. Target 60 fps on integrated graph
 - Updates: signature verified by the helper, no downgrades.
 - Active scanning only on the PC's own subnet(s); no port scanning; no packet capture.
 - v0.2+: when a cloud AI provider is selected, the UI states exactly what data is sent; users can restrict it to aggregated summaries; the local provider keeps everything on-device.
-- Dependencies pinned and audited (`cargo deny`, `cargo audit` in CI).
+- Dependencies pinned and audited (`cargo deny` in CI).
 
 ## 7. Testing and quality
 

@@ -119,7 +119,7 @@ Linux and macOS, cloud sync, multi-network profiles, port scanning, packet captu
 
 - Most consumer routers do not expose per-device traffic. Per-device usage works only with supported adapters; the UI says so plainly elsewhere.
 - OpenWrt per-client traffic needs the `nlbwmon` package on the router; the app detects it and shows how to install it if missing.
-- Code-signing certificate cost and SmartScreen reputation before public release.
+- Code-signing certificate cost and SmartScreen reputation before public release. v0.1.0 is unsigned.
 - Antivirus false positives on scanning behavior.
 - The helper runs as LocalSystem and parses data from LAN devices; parsers must be fuzzed and free of `unsafe`.
 
