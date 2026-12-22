@@ -9,6 +9,7 @@ pub mod router;
 pub mod settings;
 pub mod speed;
 pub mod time;
+pub mod update;
 pub mod usage;
 
 pub use device::{Device, DeviceId, DeviceType, Observation, ObservationSource, ObserveOutcome};
@@ -31,6 +32,7 @@ pub use speed::{
     bufferbloat_grade,
 };
 pub use time::Timestamp;
+pub use update::{INSTALLER_MAX, UPDATE_KEY, Version, updates_enabled};
 pub use usage::{
     APP_NAME_MAX, APP_PATH_MAX, AppId, AppUsage, ByteCounts, HourSlice, SeriesRow, USAGE_APPS_MAX,
     USAGE_DEVICES_MAX, USAGE_SERIES_TOP, USAGE_TICK_MAX, UsagePoint, UsageRange, UsageSeries,
