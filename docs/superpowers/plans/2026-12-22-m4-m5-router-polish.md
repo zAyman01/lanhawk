@@ -34,7 +34,7 @@
 - **WAN totals are shown as a rate** (last poll) and are not stored; the spec has no table for them.
 - **Settings live in the helper**, including notification choices and the update check. Theme, accent, low effects and "onboarding done" live in the UI (`localStorage`). Start at login is the OS setting itself.
 - **Update signature covers the version.** The version is read from the signed trusted comment (`file:Lanhawk_<version>_x64-setup.exe`), never from the manifest, so an old signed installer cannot be replayed as new.
-- **The update key is the owner's.** `crates/lanhawk-helper/update-key.pub` holds the public key; while it is empty, update checks are off and `ApplyUpdate` is refused.
+- **The update key is the owner's.** `crates/lanhawk-core/update-key.pub` (read by app and helper) holds the public key; while it is empty, update checks are off and `ApplyUpdate` is refused.
 - **Relaunch after update** is done by the newly installed helper in the user's session, only when a marker says the app was running.
 
 ## Review Focus

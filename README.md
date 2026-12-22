@@ -2,7 +2,7 @@
 
 *Lanhawk*: a hawk watching over your LAN. A Rust desktop app for Windows 11 that sees everything on your network, measures it, and helps you manage and optimize it, with an AI agent that proposes configuration changes for you to approve.
 
-Status: M0 scaffold done (workspace, Tauri shell with nav, CI). Next: M1.
+Status: v0.1 is feature complete (milestones M0 to M5) and unreleased; see [Before release](#before-release). Next: v0.2 (AI assistant).
 
 - Requirements: [docs/requirements.md](docs/requirements.md)
 - v0.1 spec: [docs/spec-v0.1.md](docs/spec-v0.1.md)
@@ -52,6 +52,7 @@ Needs Rust (stable, MSVC), Node 24 and pnpm 11.
 pnpm install
 cargo run -p lanhawk-helper -- console   # helper in the foreground, as you (own terminal)
 pnpm dev                 # runs the Vite dev server and the Tauri app
+pnpm --dir ui test       # UI logic tests
 pnpm build               # release helper + NSIS installer in target/release/bundle/nsis/
                          # (tauri.bundle.json adds the helper exe; only this build has it)
 cargo clippy --workspace --all-targets -- -D warnings
@@ -63,18 +64,20 @@ Without the console helper, the app runs in live-only fallback mode. Console mod
 
 The Metrics page probes the gateway, `1.1.1.1`, `8.8.8.8` and an optional extra host every second while it is open (every 10 seconds otherwise, recorded by the helper even with the app closed), times DNS lookups, and shows the Wi-Fi panel. Wi-Fi details are read by the app, not the helper, because Windows only shares them with apps that have location permission. The Speed page runs speed tests in the helper, on demand or on a schedule (off by default).
 
+The helper looks at the default gateway and picks a router adapter: OpenWrt over SSH (device names, data use per device with `nlbwmon`, internet speed), SNMP or UPnP (internet speed; SNMP also lists devices), or none. Logins are entered in Settings and stored by the helper only, encrypted with DPAPI. OpenWrt needs 21.02 or later: older versions offer only RSA host keys, which Lanhawk does not support.
+
 Live checks that need real hardware are `#[ignore]`d tests: `cargo test -p lanhawk-metrics --test live -- --ignored --nocapture` (probes and a Cloudflare speed test) , `cargo test -p lanhawk-wifi --test live -- --ignored --nocapture` (Wi-Fi snapshot) and, from an elevated terminal, `cargo test -p lanhawk-usage --test live -- --ignored --nocapture --test-threads 1` (ETW per-app usage).
 
 Layout: `crates/` holds the Rust workspace (`lanhawk-app` is the Tauri app, `lanhawk-helper` the service, the rest are domain crates); `ui/` holds the React frontend.
 
 ## Before release
 
+These need the project owner. [docs/release.md](docs/release.md) has the steps.
+
+- **Update key.** `crates/lanhawk-core/update-key.pub` is empty, so updates are off until the owner creates a key.
+- **Code-signing certificate.** Without one, SmartScreen warns about the installer.
 - **Speed test server terms.** The development default is Cloudflare's speed test endpoints. Confirm Cloudflare's terms allow use in a distributed third-party app; otherwise switch the default `SpeedTestServer` to M-Lab ndt7 and say so in onboarding.
-
-## Next steps
-
-1. M1: helper + discovery + live device list (see the spec, section 8).
-2. M2: metrics, Wi-Fi panel and speed tests (`docs/superpowers/plans/2026-11-23-m2-metrics-speedtest.md`).
+- **Device matrix.** Spec section 7 lists the hardware to test on; [docs/m4-m5-acceptance.md](docs/m4-m5-acceptance.md) says what has been checked so far.
 
 ## License
 
