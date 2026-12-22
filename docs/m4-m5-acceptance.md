@@ -9,7 +9,7 @@ Milestones M4 and M5 (spec section 8). Plan: `docs/superpowers/plans/2026-12-22-
 | `pnpm --dir ui build` and `pnpm --dir ui test` | pass, 17 tests |
 | `cargo fmt --all --check` | pass |
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | pass |
-| `cargo test --workspace --locked` | 305 passed, 12 ignored (they need real hardware) |
+| `cargo test --workspace --locked` | 306 passed, 12 ignored (they need real hardware) |
 | `cargo deny check` | advisories, bans, licenses, sources ok |
 
 `serde` 1.0.229 had been yanked, so it moved to 1.0.230. `deny.toml` now allows ISC, the licence of `ring` and `untrusted` (used by `russh`).
@@ -34,6 +34,7 @@ Debug build: the console helper with an empty data folder, and the app inspected
 
 - **Sweeps caused packet loss.** Every probe sent at the moment a device sweep started was lost, the gateway's included, because the sweep sent up to 64 ARP broadcasts at once over Wi-Fi. Requests are now spaced out. After the fix, three sweeps at one probe a second lost nothing. One round of 142 was lost, between sweeps.
 - **One lost ping made network health "Poor".** Idle probing sends about six pings a minute, so one miss read as 17% loss. The score now needs two misses within a minute.
+- **Impossible router counters** (final review, not the live run). A counter near the 64-bit limit overflowed, and once stored would have broken every later usage total. Such jumps now count as nothing.
 
 ## Installer
 
