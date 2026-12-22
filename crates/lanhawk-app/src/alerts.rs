@@ -2,7 +2,7 @@
 //! raised while the app was closed.
 
 use crate::backend::AppBackend;
-use lanhawk_core::{Alert, AlertKind, Device, DeviceId, Event};
+use lanhawk_core::{Alert, AlertKind, Device, DeviceId, Event, Settings};
 use lanhawk_ipc::{Command, Reply};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -109,8 +109,25 @@ impl DeviceCache {
             | Event::Sample(_)
             | Event::SpeedTestProgress(_)
             | Event::SpeedTestDone(_)
-            | Event::UsageTick(_) => None,
+            | Event::UsageTick(_)
+            | Event::DeviceUsageTick(_)
+            | Event::RouterStatus(_) => None,
         }
+    }
+}
+
+/// Whether the user wants toasts of this kind.
+fn wanted(s: &Settings, kind: AlertKind) -> bool {
+    match kind {
+        AlertKind::NewDevice => s.notify_new_device,
+        AlertKind::UntrustedOnline => s.notify_untrusted,
+    }
+}
+
+async fn settings(backend: &AppBackend) -> Settings {
+    match backend.request(Command::GetSettings).await {
+        Ok(Reply::Settings(s)) => s,
+        _ => Settings::default(),
     }
 }
 
@@ -137,6 +154,10 @@ pub async fn on_event(backend: &AppBackend, app: &AppHandle, e: &Event) {
     let Some((alert, device)) = backend.devices().observe(e) else {
         return;
     };
+    if !wanted(&settings(backend).await, alert.kind) {
+        mark_shown(backend, vec![alert.id]).await;
+        return;
+    }
     let device = match device {
         Some(d) => Some(d),
         None => list_devices(backend)
@@ -172,9 +193,14 @@ pub async fn on_event(backend: &AppBackend, app: &AppHandle, e: &Event) {
 }
 
 /// Fetches and marks unshown alerts batch by batch until none are left.
-/// Returns the first [`REPLAY_MAX`] alerts and the total count. Stops on the
-/// first failed request so an unreachable helper cannot loop it forever.
-async fn drain_unshown<F, FF, M, MF>(mut fetch: F, mut mark: M) -> (Vec<Alert>, usize)
+/// Returns the first [`REPLAY_MAX`] wanted alerts and how many were wanted.
+/// Stops on the first failed request so an unreachable helper cannot loop it
+/// forever.
+async fn drain_unshown<F, FF, M, MF>(
+    mut fetch: F,
+    mut mark: M,
+    want: impl Fn(AlertKind) -> bool,
+) -> (Vec<Alert>, usize)
 where
     F: FnMut() -> FF,
     FF: std::future::Future<Output = Option<Vec<Alert>>>,
@@ -187,8 +213,9 @@ where
         if batch.is_empty() {
             break;
         }
-        total += batch.len();
-        first.extend(batch.iter().take(REPLAY_MAX - first.len()).cloned());
+        let toasts = batch.iter().filter(|a| want(a.kind));
+        total += toasts.clone().count();
+        first.extend(toasts.take(REPLAY_MAX - first.len()).cloned());
         if !mark(batch.iter().map(|a| a.id).collect()).await {
             break;
         }
@@ -207,7 +234,8 @@ pub async fn replay(backend: &AppBackend, app: &AppHandle) {
         }
     };
     let mark = |ids: Vec<i64>| mark_shown(backend, ids);
-    let (first, total) = drain_unshown(fetch, mark).await;
+    let prefs = settings(backend).await;
+    let (first, total) = drain_unshown(fetch, mark, |k| wanted(&prefs, k)).await;
     let by_id: HashMap<DeviceId, &Device> = devices.iter().map(|d| (d.id, d)).collect();
     for a in &first {
         if let Some(d) = by_id.get(&a.device) {
@@ -319,7 +347,7 @@ mod tests {
             pending.borrow_mut().retain(|id| !ids.contains(id));
             std::future::ready(true)
         };
-        let (first, total) = tauri::async_runtime::block_on(drain_unshown(fetch, mark));
+        let (first, total) = tauri::async_runtime::block_on(drain_unshown(fetch, mark, |_| true));
         assert_eq!(total, 1200);
         assert_eq!(
             first.iter().map(|a| a.id).collect::<Vec<_>>(),
@@ -329,10 +357,41 @@ mod tests {
     }
 
     #[test]
+    fn muted_kinds_are_marked_but_not_toasted() {
+        let off = Settings {
+            notify_new_device: false,
+            ..Settings::default()
+        };
+        assert!(!wanted(&off, AlertKind::NewDevice));
+        assert!(wanted(&off, AlertKind::UntrustedOnline));
+        let left = std::cell::Cell::new(true);
+        let fetch = || {
+            let batch = if left.get() {
+                vec![
+                    alert(AlertKind::NewDevice),
+                    alert(AlertKind::UntrustedOnline),
+                ]
+            } else {
+                vec![]
+            };
+            std::future::ready(Some(batch))
+        };
+        let mark = |ids: Vec<i64>| {
+            assert_eq!(ids.len(), 2);
+            left.set(false);
+            std::future::ready(true)
+        };
+        let (first, total) =
+            tauri::async_runtime::block_on(drain_unshown(fetch, mark, |k| wanted(&off, k)));
+        assert_eq!((first.len(), total), (1, 1));
+        assert_eq!(first[0].kind, AlertKind::UntrustedOnline);
+    }
+
+    #[test]
     fn drain_stops_when_marking_fails() {
         let fetch = || std::future::ready(Some(vec![alert(AlertKind::NewDevice)]));
         let mark = |_ids: Vec<i64>| std::future::ready(false);
-        let (_, total) = tauri::async_runtime::block_on(drain_unshown(fetch, mark));
+        let (_, total) = tauri::async_runtime::block_on(drain_unshown(fetch, mark, |_| true));
         assert_eq!(total, 1);
     }
 }
