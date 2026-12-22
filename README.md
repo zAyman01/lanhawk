@@ -55,6 +55,7 @@ pnpm dev                 # runs the Vite dev server and the Tauri app
 pnpm --dir ui test       # UI logic tests
 pnpm build               # release helper + NSIS installer in target/release/bundle/nsis/
                          # (tauri.bundle.json adds the helper exe; only this build has it)
+cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo deny check

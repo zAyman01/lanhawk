@@ -19,7 +19,7 @@ A release is one NSIS installer plus `latest.json`, both attached to a GitHub re
 ## Each release
 
 1. Set the new version in `Cargo.toml` (`[workspace.package]`), `crates/lanhawk-app/tauri.conf.json` and `ui/package.json`. Use `major.minor.patch` only; the helper refuses anything else, and anything not newer than what is installed.
-2. Run the CI gate from `AGENTS.md`.
+2. Check that CI is green on the commit (`.github/workflows/`), or run its checks locally (see the README).
 3. Build and sign:
 
    ```powershell
