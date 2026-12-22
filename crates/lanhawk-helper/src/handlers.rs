@@ -1,7 +1,9 @@
 //! Executes IPC commands against the store and broadcasts resulting events.
 
 use crate::metrics::LiveLease;
+use crate::router::RouterControl;
 use crate::speed::SpeedControl;
+use crate::update::Updater;
 use crate::usage::UsageState;
 use lanhawk_core::{Event, Settings, SpeedTrigger, UsageSummary};
 use lanhawk_ipc::{Command, IpcError, Reply};
@@ -22,6 +24,9 @@ pub struct Handlers {
     /// Settings in memory; the store keeps the persisted copy.
     pub(crate) settings: Arc<RwLock<Settings>>,
     pub(crate) usage: Arc<UsageState>,
+    router: Arc<RouterControl>,
+    /// `None` in console mode: only the installed service can update itself.
+    updater: Option<Updater>,
 }
 
 impl Handlers {
@@ -32,6 +37,7 @@ impl Handlers {
         speed: Option<Arc<SpeedControl>>,
         settings: Arc<RwLock<Settings>>,
         usage: Arc<UsageState>,
+        router: Arc<RouterControl>,
     ) -> Self {
         Handlers {
             engine,
@@ -40,7 +46,13 @@ impl Handlers {
             speed,
             settings,
             usage,
+            router,
+            updater: None,
         }
+    }
+
+    pub fn with_updater(self, updater: Option<Updater>) -> Self {
+        Handlers { updater, ..self }
     }
 
     fn speed(&self) -> Result<&Arc<SpeedControl>, IpcError> {
@@ -64,6 +76,27 @@ impl Handlers {
     }
 
     pub fn handle(&self, cmd: Command) -> Result<Reply, IpcError> {
+        // The router's own state needs no database, so it never waits for one.
+        match cmd {
+            Command::RouterStatus => Ok(Reply::RouterStatus(Box::new(self.router.status()))),
+            Command::SetRouterCredentials(c) => self.router.set_credentials(c).map(|()| Reply::Ok),
+            Command::ClearRouterCredentials => self.router.clear_credentials().map(|()| Reply::Ok),
+            Command::GenerateRouterKey => self.router.public_key().map(Reply::RouterKey),
+            Command::DetectRouter => {
+                self.router.detect();
+                Ok(Reply::Ok)
+            }
+            Command::ApplyUpdate { path, signature } => match &self.updater {
+                Some(u) => u.apply(&path, &signature).map(|()| Reply::Ok),
+                None => Err(IpcError::Invalid(
+                    "updates need the installed service".into(),
+                )),
+            },
+            other => self.handle_store(other),
+        }
+    }
+
+    fn handle_store(&self, cmd: Command) -> Result<Reply, IpcError> {
         let mut eng = self.lock();
         let store = eng.registry_mut();
         let reply = match cmd {
@@ -124,7 +157,13 @@ impl Handlers {
             ),
             Command::SetSettings(s) => {
                 store.set_settings(&s).map_err(map_err)?;
-                *self.settings.write().unwrap_or_else(|p| p.into_inner()) = s.clone();
+                let old = std::mem::replace(
+                    &mut *self.settings.write().unwrap_or_else(|p| p.into_inner()),
+                    s.clone(),
+                );
+                if old.router_adapter != s.router_adapter {
+                    self.router.detect();
+                }
                 Reply::Settings(s)
             }
             Command::UsageSummary { range } => {
@@ -148,6 +187,32 @@ impl Handlers {
                         .map_err(map_err)?,
                 )
             }
+            Command::DeviceUsageSummary { range } => {
+                let from = range_start(&jiff::ZonedDateTime::now(), range);
+                Reply::DeviceUsage(store.device_usage_summary(from).map_err(map_err)?)
+            }
+            Command::DeviceUsageSeries { range } => {
+                let from = range_start(&jiff::ZonedDateTime::now(), range);
+                Reply::UsageSeries(
+                    store
+                        .device_usage_series(range.bucket(), from)
+                        .map_err(map_err)?,
+                )
+            }
+            Command::DeviceUsage { device, range } => {
+                let from = range_start(&jiff::ZonedDateTime::now(), range);
+                Reply::UsagePoints(
+                    store
+                        .device_usage(device, range.bucket(), from)
+                        .map_err(map_err)?,
+                )
+            }
+            Command::RouterStatus
+            | Command::SetRouterCredentials(_)
+            | Command::ClearRouterCredentials
+            | Command::GenerateRouterKey
+            | Command::DetectRouter
+            | Command::ApplyUpdate { .. } => unreachable!("handled above"),
         };
         Ok(reply)
     }
@@ -214,6 +279,7 @@ mod tests {
             })
             .collect();
         let (tx, rx) = broadcast::channel(16);
+        let router = RouterControl::new(std::path::Path::new("unused"), tx.clone());
         let h = Handlers::new(
             Arc::new(Mutex::new(engine)),
             tx,
@@ -221,6 +287,7 @@ mod tests {
             None,
             Arc::new(RwLock::new(Settings::default())),
             Arc::new(crate::usage::UsageState::default()),
+            router,
         );
         (h, rx, ids[0], ids[1])
     }
@@ -255,6 +322,7 @@ mod tests {
         let want = Settings {
             probe_host: Some("nas.lan".into()),
             speedtest_every_hours: Some(3),
+            ..Settings::default()
         };
         assert_eq!(
             h.handle(Command::SetSettings(want.clone())),
@@ -428,6 +496,41 @@ mod tests {
             panic!()
         };
         assert_eq!(p.len(), 1);
+    }
+
+    #[test]
+    fn device_usage_commands() {
+        let (h, _, a, _) = setup();
+        let range = UsageRange::Today;
+        assert_eq!(
+            h.handle(Command::DeviceUsageSummary { range }),
+            Ok(Reply::DeviceUsage(vec![]))
+        );
+        assert_eq!(
+            h.handle(Command::DeviceUsage { device: a, range }),
+            Ok(Reply::UsagePoints(vec![]))
+        );
+        assert_eq!(
+            h.handle(Command::DeviceUsage {
+                device: DeviceId(999),
+                range
+            }),
+            Err(IpcError::NotFound)
+        );
+    }
+
+    #[test]
+    fn router_commands_without_a_router() {
+        let (h, ..) = setup();
+        assert_eq!(
+            h.handle(Command::RouterStatus),
+            Ok(Reply::RouterStatus(Box::default()))
+        );
+        assert_eq!(h.handle(Command::DetectRouter), Ok(Reply::Ok));
+        assert!(matches!(
+            h.handle(Command::GenerateRouterKey),
+            Err(IpcError::Invalid(_))
+        ));
     }
 
     #[test]
