@@ -5,6 +5,7 @@
   "scripts": {
     "dev": "tauri dev",
     "build": "cargo build -p lanhawk-helper --release && tauri build --config crates/lanhawk-app/tauri.bundle.json",
+    "release": "node scripts/release.mjs",
     "tauri": "tauri"
   },
   "devDependencies": {
