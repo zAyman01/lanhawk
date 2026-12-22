@@ -12,6 +12,9 @@ use std::collections::{BTreeMap, HashMap};
 
 /// A longer pause starts over: spreading it evenly would say nothing true.
 const MAX_GAP_MS: i64 = 35 * 86_400_000;
+/// More than this between two reads (1 PiB, over 2 Gbit/s for the longest gap)
+/// is a broken counter. Stored, it would overflow every later sum.
+const MAX_MOVED: u64 = 1 << 50;
 
 /// Bytes of one local hour, by device.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,7 +68,8 @@ impl Store {
                 // moved is unknown, so nothing is counted.
                 if let (Some(bytes_in), Some(bytes_out)) =
                     (c.rx.checked_sub(rx), c.tx.checked_sub(tx_))
-                    && bytes_in + bytes_out > 0
+                    && (bytes_in > 0 || bytes_out > 0)
+                    && bytes_in.max(bytes_out) <= MAX_MOVED
                     && let Some(device) = resolve_mac(&tx, &c.mac)?
                 {
                     moved.entry(device.0).or_default().add(ByteCounts {
@@ -252,6 +256,17 @@ mod tests {
         assert!(poll(&mut s, 60_000, &[c(PHONE, 4_000, 9_500)]).is_empty());
         poll(&mut s, 120_000, &[c(PHONE, 4_010, 9_501)]);
         assert_eq!(totals(&s), [(phone, 10, 1)]);
+    }
+
+    #[test]
+    fn absurd_counters_count_nothing() {
+        let mut s = Store::open_in_memory().unwrap();
+        let tv = device(&mut s, TV);
+        poll(&mut s, 0, &[]);
+        assert!(poll(&mut s, 60_000, &[c(TV, u64::MAX, u64::MAX)]).is_empty());
+        poll(&mut s, 120_000, &[c(TV, 100, 100)]);
+        poll(&mut s, 180_000, &[c(TV, 142, 101)]);
+        assert_eq!(totals(&s), [(tv, 42, 1)]);
     }
 
     #[test]
