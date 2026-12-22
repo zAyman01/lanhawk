@@ -1,0 +1,32 @@
+@@release
+DISTRIB_ID='OpenWrt'
+DISTRIB_RELEASE='23.05.5'
+DISTRIB_TARGET='mvebu/cortexa9'
+@@model
+Linksys WRT3200ACM
+@@leases
+1766433600 da:a1:19:11:22:33 192.168.1.142 pixel-8 01:da:a1:19:11:22:33
+1766433601 3c:22:fb:44:55:66 192.168.1.20 * 01:3c:22:fb:44:55:66
+@@neigh
+192.168.1.142 dev br-lan lladdr da:a1:19:11:22:33 REACHABLE
+fe80::d8a1:19ff:fe11:2233 dev br-lan lladdr da:a1:19:11:22:33 STALE
+192.168.1.77 dev br-lan  FAILED
+192.168.1.30 dev br-lan lladdr b8:27:eb:77:88:99 STALE
+203.0.113.1 dev eth0.2 lladdr 00:01:5c:aa:bb:cc REACHABLE
+@@wan
+{
+	"up": true,
+	"l3_device": "eth0.2",
+	"proto": "dhcp",
+	"device": "eth0.2",
+	"ipv4-address": [ { "address": "203.0.113.50", "mask": 24 } ]
+}
+@@dev
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo: 1000 10 0 0 0 0 0 0 1000 10 0 0 0 0 0 0
+br-lan: 55555 100 0 0 0 0 0 0 66666 100 0 0 0 0 0 0
+eth0.2:98765432100 80000 0 0 0 0 0 0 1234567890 70000 0 0 0 0 0 0
+@@nlbw
+{"columns":["mac","conns","rx_bytes","rx_pkts","tx_bytes","tx_pkts"],"data":[["da:a1:19:11:22:33",120,5368709120,4000000,104857600,900000],["3c:22:fb:44:55:66",7,2048,10,1024,9],["00:00:00:00:00:00",1,99,1,99,1]]}
+@@end

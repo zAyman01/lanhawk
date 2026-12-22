@@ -9,3 +9,23 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+lanhawk-core = { version = "0.1.0", path = "../lanhawk-core" }
+lanhawk-scan = { version = "0.1.0", path = "../lanhawk-scan" }
+aes = "0.9.4"
+async-trait = "0.1.92"
+hmac = "0.13.0"
+quick-xml = "0.42.0"
+reqwest = { version = "0.13.5", default-features = false }
+russh = { version = "0.66.2", default-features = false, features = ["ring", "cipher-aes-ctr"] }
+serde_json = "1.0.154"
+sha1 = "0.11.0"
+sha2 = "0.11.1"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["net", "rt", "sync", "time", "macros", "io-util"] }
+tracing = "0.1.44"
+
+[dev-dependencies]
+proptest = "1.12.0"
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "time"] }
