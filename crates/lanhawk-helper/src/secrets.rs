@@ -25,7 +25,8 @@ pub struct KeyPair {
 pub struct Entry {
     pub credentials: Option<RouterCredentials>,
     pub key: Option<KeyPair>,
-    /// Host key fingerprint pinned at the first login.
+    /// Fingerprint of the router's SSH host key or TLS key, pinned at the
+    /// first login.
     pub host_key: Option<String>,
 }
 

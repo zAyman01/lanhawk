@@ -1,7 +1,7 @@
-//! The OpenWrt adapter against an in-process SSH server.
+//! The SSH adapter against an in-process SSH server.
 
 use lanhawk_core::{RouterCredentials, Secret};
-use lanhawk_router::openwrt::{OpenWrt, generate_key};
+use lanhawk_router::ssh::{Ssh, generate_key};
 use lanhawk_router::{Login, RouterAdapter, RouterError};
 use russh::keys::{Algorithm, PrivateKey};
 use russh::server::{self, Auth, Msg, Session, VerifiedPublicKey};
@@ -18,6 +18,7 @@ const PASSWORD: &str = "test-only";
 struct Router {
     /// Public key line accepted for key logins.
     key: Option<String>,
+    output: Vec<u8>,
 }
 
 impl server::Handler for Router {
@@ -67,7 +68,7 @@ impl server::Handler for Router {
     ) -> Result<(), Self::Error> {
         assert!(String::from_utf8_lossy(command).contains("nlbw -c json"));
         session.channel_success(channel)?;
-        session.data(channel, OUTPUT.as_bytes().to_vec())?;
+        session.data(channel, self.output.clone())?;
         session.exit_status_request(channel, 0)?;
         session.eof(channel)?;
         session.close(channel)
@@ -79,6 +80,10 @@ fn host_key() -> PrivateKey {
 }
 
 async fn serve(key: Option<String>) -> u16 {
+    serve_output(key, OUTPUT.into()).await
+}
+
+async fn serve_output(key: Option<String>, output: Vec<u8>) -> u16 {
     let config = Arc::new(server::Config {
         auth_rejection_time: Duration::from_millis(10),
         auth_rejection_time_initial: Some(Duration::ZERO),
@@ -89,8 +94,9 @@ async fn serve(key: Option<String>) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
+        let router = Router { key, output };
         while let Ok((stream, _)) = listener.accept().await {
-            let (config, handler) = (config.clone(), Router { key: key.clone() });
+            let (config, handler) = (config.clone(), router.clone());
             tokio::spawn(async move {
                 if let Ok(s) = server::run_stream(config, stream, handler).await {
                     let _ = s.await;
@@ -101,13 +107,13 @@ async fn serve(key: Option<String>) -> u16 {
     port
 }
 
-fn password_login(port: u16, password: &str, host_key: Option<String>) -> OpenWrt {
+fn password_login(port: u16, password: &str, host_key: Option<String>) -> Ssh {
     let credentials = RouterCredentials::SshPassword {
         username: "root".into(),
         password: Secret(password.into()),
         port,
     };
-    OpenWrt::new(
+    Ssh::new(
         Ipv4Addr::LOCALHOST,
         Login {
             credentials,
@@ -134,6 +140,13 @@ async fn password_login_reads_and_pins_the_host_key() {
         .poll()
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn a_reply_without_end_is_refused() {
+    let port = serve_output(None, vec![b'x'; 5 * 1024 * 1024]).await;
+    let r = password_login(port, PASSWORD, None).poll().await;
+    assert_eq!(r, Err(RouterError::Protocol("reply too large".into())));
 }
 
 #[tokio::test]
@@ -169,18 +182,19 @@ async fn generated_key_logs_in() {
         ssh_key: Some(key),
         host_key: None,
     };
-    let mut a = OpenWrt::new(Ipv4Addr::LOCALHOST, login(private)).unwrap();
+    let mut a = Ssh::new(Ipv4Addr::LOCALHOST, login(private)).unwrap();
     a.poll().await.unwrap();
     let (stranger, _) = generate_key().unwrap();
-    let mut b = OpenWrt::new(Ipv4Addr::LOCALHOST, login(stranger)).unwrap();
+    let mut b = Ssh::new(Ipv4Addr::LOCALHOST, login(stranger)).unwrap();
     assert_eq!(b.poll().await, Err(RouterError::AuthFailed));
 }
 
 #[tokio::test]
-async fn closed_port_is_unreachable() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
+async fn closed_port_is_named() {
+    // Taken but not listening, so that no other test can open it meanwhile.
+    let taken = tokio::net::TcpSocket::new_v4().unwrap();
+    taken.bind(([127, 0, 0, 1], 0).into()).unwrap();
+    let port = taken.local_addr().unwrap().port();
     let r = password_login(port, PASSWORD, None).poll().await;
-    assert!(matches!(r, Err(RouterError::Unreachable(_))), "{r:?}");
+    assert_eq!(r, Err(RouterError::Closed(port)));
 }

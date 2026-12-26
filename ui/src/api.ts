@@ -3,10 +3,17 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  Alert,
+  DataPlan,
   Device,
+  DeviceType,
   DeviceUsage,
+  GatewayInfo,
   HelperState,
+  InternetUsage,
   LanEvent,
+  Network,
+  Outage,
   PresenceInterval,
   RollupBucket,
   RouterCredentials,
@@ -32,6 +39,13 @@ export const api = {
   setPinned: (id: number, pinned: boolean) => invoke<Device>("set_pinned", { id, pinned }),
   setTrusted: (id: number, trusted: boolean) => invoke<Device>("set_trusted", { id, trusted }),
   mergeDevices: (from: number, into: number) => invoke<Device>("merge_devices", { from, into }),
+  /** null goes back to the automatic guess. */
+  setDeviceType: (id: number, deviceType: DeviceType | null) =>
+    invoke<Device>("set_device_type", { id, deviceType }),
+  forgetDevice: (id: number) => invoke<void>("forget_device", { id }),
+  wakeDevice: (id: number) => invoke<void>("wake_device", { id }),
+  alerts: (from: number, to: number) => invoke<Alert[]>("alerts", { from, to }),
+  outages: (from: number, to: number) => invoke<Outage[]>("outages", { from, to }),
   repairHelper: () => invoke<void>("repair_helper"),
   setLive: (on: boolean) => invoke<void>("set_live", { on }),
   samplesRange: (from: number, to: number) => invoke<Sample[]>("samples_range", { from, to }),
@@ -51,7 +65,14 @@ export const api = {
   deviceUsageSeries: (range: UsageRange) => invoke<UsageSeries>("device_usage_series", { range }),
   deviceUsage: (device: number, range: UsageRange) =>
     invoke<UsagePoint[]>("device_usage", { device, range }),
+  internetUsage: (range: UsageRange) => invoke<InternetUsage>("internet_usage", { range }),
+  dataPlan: () => invoke<DataPlan>("data_plan"),
+  /** Bytes the provider counted in this cycle; null goes back to Lanhawk's count. */
+  setDataUsed: (used: number | null) => invoke<DataPlan>("set_data_used", { used }),
+  networks: () => invoke<Network[]>("networks"),
+  answerNetwork: (gateway: GatewayInfo, scan: boolean) => invoke<void>("answer_network", { gateway, scan }),
   routerStatus: () => invoke<RouterStatus>("router_status"),
+  openRouterPage: () => invoke<void>("open_router_page"),
   setRouterCredentials: (credentials: RouterCredentials) =>
     invoke<void>("set_router_credentials", { credentials }),
   clearRouterCredentials: () => invoke<void>("clear_router_credentials"),

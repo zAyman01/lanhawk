@@ -97,6 +97,49 @@ pub struct UsageSeries {
     pub series: Vec<SeriesRow>,
 }
 
+/// Who counted internet traffic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DataSource {
+    /// The router's own totals: the whole network.
+    Router,
+    /// This PC only, because the router gives no totals. Traffic inside the
+    /// network is left out.
+    ThisPc,
+}
+
+/// Internet traffic over a range, from the best source there is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InternetUsage {
+    pub source: DataSource,
+    pub points: Vec<UsagePoint>,
+}
+
+/// Internet bytes just counted for one local hour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InternetTick {
+    pub source: DataSource,
+    pub hour: Timestamp,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+}
+
+/// Internet use in the current cycle of the data plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DataPlan {
+    pub source: DataSource,
+    /// First day of the cycle, and first day of the next one.
+    pub start: Timestamp,
+    pub end: Timestamp,
+    /// Bytes used, in + out, including the user's correction.
+    pub used: u64,
+    pub limit: Option<u64>,
+    /// The user told us what the provider counted in this cycle.
+    pub corrected: bool,
+    /// Counted bytes by local day, oldest first, days with data only.
+    pub days: Vec<UsagePoint>,
+}
+
 /// A part of an interval inside one local clock hour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HourSlice {

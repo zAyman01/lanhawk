@@ -4,12 +4,15 @@ import {
   Cpu,
   Gamepad2,
   Laptop,
+  Network,
   Printer,
   Router,
+  Server,
   Smartphone,
   Speaker,
   Tablet,
   Tv,
+  Watch,
   type LucideIcon,
 } from "lucide-react";
 import type { DeviceType } from "../types";
@@ -24,6 +27,9 @@ const icons: Record<DeviceType, LucideIcon> = {
   speaker: Speaker,
   camera: Camera,
   console: Gamepad2,
+  watch: Watch,
+  server: Server,
+  network: Network,
   iot: Cpu,
   unknown: CircleHelp,
 };

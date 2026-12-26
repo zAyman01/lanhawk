@@ -13,7 +13,8 @@ use std::time::Duration;
 fn start() -> (Session, Arc<Mutex<Tally>>) {
     let tally = Arc::new(Mutex::new(Tally::default()));
     let (tx, _rx) = mpsc::channel();
-    let s = Session::start(tally.clone(), tx).expect("session starts (run elevated)");
+    let s = Session::start(tally.clone(), Default::default(), tx)
+        .expect("session starts (run elevated)");
     // Let the provider enable before generating traffic.
     std::thread::sleep(Duration::from_secs(2));
     (s, tally)
@@ -29,7 +30,7 @@ fn kernel_network_events_counted() {
     let mut body = Vec::new();
     c.read_to_end(&mut body).unwrap();
     std::thread::sleep(Duration::from_secs(3));
-    let counts = tally.lock().unwrap().take();
+    let (counts, internet) = tally.lock().unwrap().take();
     println!("events handled: {}", s.events_handled());
     let me = counts
         .get(&std::process::id())
@@ -38,6 +39,8 @@ fn kernel_network_events_counted() {
     println!("{me:?}, response {} bytes", body.len());
     assert!(me.bytes_out >= req.len() as u64);
     assert!(me.bytes_in > 0);
+    // Other programs may add to it; this process talked to the internet only.
+    assert!(internet.bytes_in >= me.bytes_in && internet.bytes_out >= me.bytes_out);
 }
 
 #[test]
@@ -55,7 +58,7 @@ fn loopback_not_counted() {
     c.read_to_end(&mut got).unwrap();
     server.join().unwrap();
     std::thread::sleep(Duration::from_secs(3));
-    let counts = tally.lock().unwrap().take();
+    let (counts, _) = tally.lock().unwrap().take();
     let me = counts.get(&std::process::id()).copied().unwrap_or_default();
     println!("{me:?}");
     assert!(me.total() < 64 * 1024);
@@ -64,7 +67,8 @@ fn loopback_not_counted() {
 #[test]
 #[ignore]
 fn drain_names_this_process() {
-    let c = lanhawk_usage::win::Collector::start().expect("collector starts (run elevated)");
+    let c = lanhawk_usage::win::Collector::start(Default::default())
+        .expect("collector starts (run elevated)");
     std::thread::sleep(Duration::from_secs(2));
     let mut s = TcpStream::connect("1.1.1.1:80").unwrap();
     s.write_all(b"GET / HTTP/1.1\r\nHost: one.one.one.one\r\nConnection: close\r\n\r\n")
@@ -74,7 +78,7 @@ fn drain_names_this_process() {
     std::thread::sleep(Duration::from_secs(3));
     let exe = std::env::current_exe().unwrap();
     let file = exe.file_name().unwrap().to_string_lossy().to_lowercase();
-    let drained = c.drain();
+    let drained = c.drain().apps;
     for (id, counts) in &drained {
         println!("{} | {} | {counts:?}", id.name, id.key);
     }
@@ -91,13 +95,14 @@ fn stale_session_replaced() {
     std::mem::forget(s);
     let tally = Arc::new(Mutex::new(Tally::default()));
     let (tx, _rx) = mpsc::channel();
-    assert!(Session::start(tally, tx).is_ok());
+    assert!(Session::start(tally, Default::default(), tx).is_ok());
 }
 
 #[test]
 #[ignore]
 fn stopped_session_is_detected() {
-    let c = lanhawk_usage::win::Collector::start().expect("collector starts (run elevated)");
+    let c = lanhawk_usage::win::Collector::start(Default::default())
+        .expect("collector starts (run elevated)");
     assert!(c.is_alive());
     // Another process stopping our session by name, as a second helper would.
     ferrisetw::trace::stop_trace_by_name(lanhawk_usage::win::SESSION_NAME).unwrap();

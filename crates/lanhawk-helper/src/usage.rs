@@ -1,5 +1,6 @@
-//! Per-app usage collection: drains the ETW collector every 10 s into the
-//! store (local hour and local day) and onto the event stream.
+//! Usage of this PC, per app and over the internet: drains the ETW collector
+//! every 10 s into the store (local hour and local day) and onto the event
+//! stream.
 
 use lanhawk_core::{AppId, AppUsage, ByteCounts, Timestamp, USAGE_TICK_MAX, UsageTick};
 use lanhawk_store::{Store, StoreError};
@@ -88,9 +89,10 @@ pub use win::run;
 #[cfg(windows)]
 mod win {
     use super::{UsageState, record_drain, state_tick};
-    use crate::handlers::SharedEngine;
+    use crate::engine::{SharedEngine, with_engine};
     use lanhawk_core::{AppId, Event};
-    use lanhawk_usage::win::Collector;
+    use lanhawk_usage::win::{Collector, OwnAddresses};
+    use lanhawk_usage::{day_start, hour_start};
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -102,41 +104,57 @@ mod win {
 
     type Ids = Arc<Mutex<HashMap<String, AppId>>>;
 
+    /// Looks this PC's addresses up again: another Wi-Fi or a new lease can
+    /// change them at any time.
+    fn refresh(own: &OwnAddresses) {
+        let now = lanhawk_scan::win::networks();
+        *own.write().unwrap_or_else(|p| p.into_inner()) = now.into_iter().map(|n| n.addr).collect();
+    }
+
     async fn flush(
         engine: &SharedEngine,
         events: &broadcast::Sender<Event>,
         collector: &Arc<Collector>,
+        own: &OwnAddresses,
         ids: &Ids,
     ) {
-        let (engine, c, ids) = (engine.clone(), collector.clone(), ids.clone());
-        let r = tokio::task::spawn_blocking(move || {
+        let (c, own) = (collector.clone(), own.clone());
+        // Naming processes takes a moment: done before the store is locked.
+        let drained = tokio::task::spawn_blocking(move || {
+            refresh(&own);
             let drained = c.drain();
             tracing::trace!(
-                apps = drained.len(),
+                apps = drained.apps.len(),
                 events = c.events_handled(),
                 "usage drain"
             );
-            if drained.is_empty() {
-                return Ok(None);
-            }
-            let mut eng = engine.lock().unwrap_or_else(|p| p.into_inner());
-            let mut ids = ids.lock().unwrap_or_else(|p| p.into_inner());
-            record_drain(
-                eng.registry_mut(),
-                &jiff::ZonedDateTime::now(),
-                drained,
-                &mut ids,
-            )
-            .map(Some)
+            drained
         })
         .await;
-        match r {
-            Ok(Ok(Some(tick))) => {
-                let _ = events.send(Event::UsageTick(tick));
+        let drained = match drained {
+            Ok(d) if d.apps.is_empty() => return,
+            Ok(d) => d,
+            Err(e) => {
+                tracing::error!(error = %e, "usage drain panicked");
+                return;
             }
-            Ok(Ok(None)) => {}
-            Ok(Err(e)) => tracing::error!(error = %e, "saving usage failed"),
-            Err(e) => tracing::error!(error = %e, "usage flush task panicked"),
+        };
+        let ids = ids.clone();
+        let news = with_engine(engine, "saving usage", move |eng| {
+            let (store, now) = (eng.registry_mut(), jiff::ZonedDateTime::now());
+            let mut ids = ids.lock().unwrap_or_else(|p| p.into_inner());
+            let tick = record_drain(store, &now, drained.apps, &mut ids)?;
+            let mut news = vec![Event::UsageTick(tick)];
+            if drained.internet.total() > 0 {
+                let (hour, day) = (hour_start(&now), day_start(&now));
+                let tick = store.add_pc_internet(hour, day, drained.internet)?;
+                news.push(Event::InternetTick(tick));
+            }
+            Ok(news)
+        })
+        .await;
+        for e in news.unwrap_or_default() {
+            let _ = events.send(e);
         }
     }
 
@@ -159,6 +177,7 @@ mod win {
         mut shutdown: watch::Receiver<bool>,
     ) {
         let ids: Ids = Arc::default();
+        let own = OwnAddresses::default();
         let mut collector: Option<Arc<Collector>> = None;
         let mut next_try = Instant::now();
         let mut tick = interval(FLUSH_EVERY);
@@ -167,7 +186,12 @@ mod win {
             tokio::select! {
                 _ = tick.tick() => {
                     if collector.is_none() && Instant::now() >= next_try {
-                        match tokio::task::spawn_blocking(Collector::start).await {
+                        let addresses = own.clone();
+                        let start = move || {
+                            refresh(&addresses);
+                            Collector::start(addresses)
+                        };
+                        match tokio::task::spawn_blocking(start).await {
                             Ok(Ok(c)) => {
                                 tracing::info!("usage collection started");
                                 collector = Some(Arc::new(c));
@@ -184,7 +208,7 @@ mod win {
                         }
                     }
                     if let Some(c) = &collector {
-                        flush(&engine, &events, c, &ids).await;
+                        flush(&engine, &events, c, &own, &ids).await;
                         if !c.is_alive() {
                             tracing::warn!("usage session stopped; retrying in 60 s");
                             collector = None;
@@ -196,7 +220,7 @@ mod win {
                 _ = shutdown.changed() => {
                     if *shutdown.borrow() {
                         if let Some(c) = &collector {
-                            flush(&engine, &events, c, &ids).await;
+                            flush(&engine, &events, c, &own, &ids).await;
                         }
                         state.set_collecting(false);
                         return;

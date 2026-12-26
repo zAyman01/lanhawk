@@ -91,7 +91,7 @@ export function UsageTable({
                 <button
                   type="button"
                   onClick={() => toggle(c.key)}
-                  className="inline-flex items-center gap-1 hover:text-fg"
+                  className="-my-1 inline-flex min-w-6 items-center gap-1 py-1 hover:text-fg"
                 >
                   {c.label || nameLabel}
                   {sort.key === c.key &&
@@ -144,7 +144,11 @@ export function UsageTable({
                 <td className="px-4 py-2 text-right tabular-nums">{bytes(a.bytes_out)}</td>
                 <td className="px-4 py-2 text-right font-medium tabular-nums">{bytes(total(a))}</td>
                 <td className="px-4 py-2">
-                  <div className="h-1.5 rounded-full bg-surface-2" aria-label={`${Math.round(share * 100)}% of total`}>
+                  <div
+                    role="img"
+                    aria-label={`${Math.round(share * 100)}% of total`}
+                    className="h-1.5 rounded-full bg-surface-2"
+                  >
                     <div className="h-full rounded-full bg-accent" style={{ width: `${share * 100}%` }} />
                   </div>
                 </td>

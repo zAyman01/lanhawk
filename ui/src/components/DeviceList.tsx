@@ -2,18 +2,22 @@ import { useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { motion, useReducedMotionConfig } from "framer-motion";
 import { ArrowDown, ArrowUp, Pin } from "lucide-react";
 import type { Device } from "../types";
-import { displayName } from "../store";
-import { DAY, ago, ipKey, typeLabel } from "../format";
+import { displayName, isNew } from "../devices";
+import { ago, ipKey, typeLabel } from "../format";
 import { duration, ease } from "../motion";
 
 type SortKey = "name" | "ip" | "vendor" | "type" | "last_seen";
 
-const columns: { key: SortKey; label: string }[] = [
-  { key: "name", label: "Name" },
+/** Shown only where the list is wide enough; the details have them, too. */
+const medium = "hidden @lg:table-cell";
+const wide = "hidden @3xl:table-cell";
+
+const columns: { key: SortKey; label: string; className?: string }[] = [
+  { key: "name", label: "Name", className: "w-3/5 @3xl:w-2/5" },
   { key: "ip", label: "IP" },
-  { key: "vendor", label: "Vendor" },
-  { key: "type", label: "Type" },
-  { key: "last_seen", label: "Last seen" },
+  { key: "vendor", label: "Maker", className: wide },
+  { key: "type", label: "Type", className: medium },
+  { key: "last_seen", label: "Last seen", className: medium },
 ];
 
 function sortValue(d: Device, key: SortKey): string | number {
@@ -25,7 +29,7 @@ function sortValue(d: Device, key: SortKey): string | number {
     case "vendor":
       return (d.vendor ?? "~").toLowerCase();
     case "type":
-      return typeLabel[d.device_type] ?? d.device_type;
+      return typeLabel[d.device_type];
     case "last_seen":
       // Online devices count as seen now.
       return d.online ? Number.MAX_SAFE_INTEGER : d.last_seen;
@@ -64,6 +68,9 @@ export function DeviceList({
     });
   }, [devices, sort]);
 
+  // Filtering can leave fewer rows than the one that had the focus.
+  const reachable = Math.min(focusIdx, sorted.length - 1);
+
   const focusRow = (i: number) => {
     const next = Math.max(0, Math.min(sorted.length - 1, i));
     setFocusIdx(next);
@@ -89,7 +96,7 @@ export function DeviceList({
   }
 
   return (
-    <div className="overflow-hidden rounded-card border border-line bg-surface">
+    <div className="@container overflow-hidden rounded-card border border-line bg-surface">
       <table className="w-full border-collapse text-sm">
         <thead className="text-left text-muted">
           <tr className="border-b border-line">
@@ -100,11 +107,11 @@ export function DeviceList({
                   key={c.key}
                   scope="col"
                   aria-sort={active ? (sort.desc ? "descending" : "ascending") : "none"}
-                  className="px-4 py-2 font-medium"
+                  className={`px-4 py-2 font-medium whitespace-nowrap ${c.className ?? ""}`}
                 >
                   <button
                     type="button"
-                    className="flex items-center gap-1 hover:text-fg"
+                    className="-my-1 flex min-w-6 items-center gap-1 py-1 hover:text-fg"
                     onClick={() =>
                       setSort((s) => ({ key: c.key, desc: s.key === c.key ? !s.desc : false }))
                     }
@@ -136,7 +143,7 @@ export function DeviceList({
                 ease,
                 delay: reduce ? 0 : Math.min(i, 20) * STAGGER,
               }}
-              tabIndex={i === focusIdx ? 0 : -1}
+              tabIndex={i === reachable ? 0 : -1}
               aria-selected={d.id === selectedId}
               onFocus={() => setFocusIdx(i)}
               onClick={() => onOpen(d.id)}
@@ -145,7 +152,8 @@ export function DeviceList({
                 d.id === selectedId ? "bg-surface-2" : ""
               }`}
             >
-              <td className="px-4 py-2.5">
+              {/* No width of its own, so a long name is cut instead of widening the table. */}
+              <td className="max-w-0 px-4 py-2.5">
                 {/* Shared element with the detail panel: an invisible
                     backdrop the panel grows out of. It unmounts while the
                     panel is open so the row itself stays visible. */}
@@ -156,19 +164,23 @@ export function DeviceList({
                     aria-hidden
                   />
                 )}
-                <span className="flex items-center gap-2">
-                  <OnlineDot online={d.online} />
-                  <span className="truncate font-medium text-fg">{displayName(d)}</span>
-                  {d.pinned && <Pin className="size-3 text-muted" aria-label="Pinned" />}
+                <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                  <span className="flex max-w-full items-center gap-2">
+                    <OnlineDot online={d.online} />
+                    <span className="truncate font-medium text-fg" title={displayName(d)}>
+                      {displayName(d)}
+                    </span>
+                    {d.pinned && <Pin className="size-3 shrink-0 text-muted" role="img" aria-label="Pinned" />}
+                  </span>
                   {d.private_mac && <Badge tone="muted">Private MAC</Badge>}
-                  {now - d.first_seen < DAY && <Badge tone="accent">New</Badge>}
+                  {isNew(d, now) && <Badge tone="accent">New</Badge>}
                   {!d.trusted && <Badge tone="warn">Untrusted</Badge>}
                 </span>
               </td>
               <td className="px-4 py-2.5 tabular-nums">{d.ip ?? "—"}</td>
-              <td className="px-4 py-2.5 text-muted">{d.vendor ?? "—"}</td>
-              <td className="px-4 py-2.5 text-muted">{typeLabel[d.device_type]}</td>
-              <td className="px-4 py-2.5 text-muted">
+              <td className={`px-4 py-2.5 text-muted ${wide}`}>{d.vendor ?? "—"}</td>
+              <td className={`px-4 py-2.5 text-muted ${medium}`}>{typeLabel[d.device_type]}</td>
+              <td className={`px-4 py-2.5 whitespace-nowrap text-muted ${medium}`}>
                 {d.online ? "Online" : ago(d.last_seen, now)}
               </td>
             </motion.tr>
@@ -181,12 +193,11 @@ export function DeviceList({
 
 export function OnlineDot({ online }: { online: boolean }) {
   return (
-    <span className="relative flex size-2 shrink-0" aria-label={online ? "Online" : "Offline"}>
-      {online && (
-        <span className="absolute inline-flex size-full rounded-full bg-good opacity-60 motion-safe:animate-ping" />
-      )}
-      <span className={`relative inline-flex size-2 rounded-full ${online ? "bg-good" : "bg-muted"}`} />
-    </span>
+    <span
+      className={`size-2 shrink-0 rounded-full ${online ? "bg-good" : "bg-muted"}`}
+      role="img"
+      aria-label={online ? "Online" : "Offline"}
+    />
   );
 }
 
@@ -198,7 +209,7 @@ const tones = {
 
 export function Badge({ tone, children }: { tone: keyof typeof tones; children: string }) {
   return (
-    <span className={`rounded-full border px-1.5 py-px text-[11px] leading-4 ${tones[tone]}`}>
+    <span className={`rounded-full border px-1.5 py-px text-[11px] leading-4 whitespace-nowrap ${tones[tone]}`}>
       {children}
     </span>
   );

@@ -1,6 +1,6 @@
 use crate::{
-    Device, DeviceId, DeviceUsageTick, RouterStatus, Sample, SpeedTestOutcome, SpeedTestProgress,
-    Timestamp, UsageTick,
+    DataPlan, Device, DeviceId, DeviceUsageTick, InternetTick, Network, Outage, RouterStatus,
+    Sample, SpeedTestOutcome, SpeedTestProgress, Timestamp, UsageTick,
 };
 use serde::{Deserialize, Serialize};
 
@@ -9,14 +9,24 @@ use serde::{Deserialize, Serialize};
 pub enum AlertKind {
     NewDevice,
     UntrustedOnline,
+    InternetDown,
+    /// `Alert::value` is the length of the outage in ms.
+    InternetBack,
+    /// `Alert::value` is the share of the data plan used, in percent.
+    DataLimit,
 }
+
+/// Most alerts one reply carries.
+pub const ALERTS_REPLY_MAX: usize = 1000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Alert {
     pub id: i64,
     pub ts: Timestamp,
-    pub device: DeviceId,
+    /// `None` when the alert is about the network, not a device.
+    pub device: Option<DeviceId>,
     pub kind: AlertKind,
+    pub value: Option<i64>,
     pub shown: bool,
 }
 
@@ -26,9 +36,18 @@ pub struct Alert {
 pub enum Event {
     DeviceSeen(Device),
     NewDevice(Device),
-    DeviceLost { id: DeviceId, at: Timestamp },
+    DeviceLost {
+        id: DeviceId,
+        at: Timestamp,
+    },
     DeviceUpdated(Device),
-    DevicesMerged { from: DeviceId, into: DeviceId },
+    DevicesMerged {
+        from: DeviceId,
+        into: DeviceId,
+    },
+    DeviceForgotten {
+        id: DeviceId,
+    },
     Alert(Alert),
     Sample(Sample),
     SpeedTestProgress(SpeedTestProgress),
@@ -36,6 +55,12 @@ pub enum Event {
     UsageTick(UsageTick),
     DeviceUsageTick(DeviceUsageTick),
     RouterStatus(Box<RouterStatus>),
+    /// An outage began (`end` is `None`) or ended.
+    Outage(Outage),
+    InternetTick(InternetTick),
+    DataPlan(Box<DataPlan>),
+    /// The networks this PC is on now, with the user's answers.
+    Networks(Vec<Network>),
 }
 
 #[cfg(test)]

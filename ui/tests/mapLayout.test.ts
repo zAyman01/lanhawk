@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { MAP_MAX, layout } from "../src/mapLayout.ts";
+import { layout, MAP_MAX, pulse, REST_MS } from "../src/mapLayout.ts";
 
 const ids = (n: number) => Array.from({ length: n }, (_, i) => i + 1);
 
@@ -16,4 +16,17 @@ test("every device gets its own place inside the box", () => {
 
 test("devices beyond the limit are left out", () => {
   assert.equal(layout(ids(MAP_MAX + 50)).length, MAP_MAX);
+});
+
+test("links pulse while the window is used and rest after that", () => {
+  const start = 5000;
+  assert.equal(pulse(start, start, start), 0, "fades in");
+  assert.equal(pulse(start + 500, start, start), 0.5);
+  assert.equal(pulse(start + 1000, start, start), 1);
+  assert.equal(pulse(start + REST_MS - 1000, start, start), 1);
+  assert.equal(pulse(start + REST_MS - 250, start, start), 0.25, "fades out");
+  assert.equal(pulse(start + REST_MS, start, start), 0);
+  assert.equal(pulse(start + 3 * REST_MS, start, start), 0);
+  // Used again before the rest: no dip.
+  assert.equal(pulse(start + REST_MS, start, start + 10_000), 1);
 });

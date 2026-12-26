@@ -2,19 +2,19 @@
 
 use crate::devices::resolve_mac;
 use crate::usage::{DEVICES, add_rows, from_sql, to_sql};
-use crate::{Store, StoreError};
+use crate::{Store, StoreError, enum_to_sql};
 use lanhawk_core::{
     ByteCounts, Device, DeviceId, DeviceUsage, HourSlice, Mac, RouterClient, Timestamp,
-    TrafficCounter,
+    TrafficCounter, TypeGuess,
 };
 use rusqlite::{OptionalExtension, params};
 use std::collections::{BTreeMap, HashMap};
 
 /// A longer pause starts over: spreading it evenly would say nothing true.
-const MAX_GAP_MS: i64 = 35 * 86_400_000;
+pub(crate) const MAX_GAP_MS: i64 = 35 * 86_400_000;
 /// More than this between two reads (1 PiB, over 2 Gbit/s for the longest gap)
 /// is a broken counter. Stored, it would overflow every later sum.
-const MAX_MOVED: u64 = 1 << 50;
+pub(crate) const MAX_MOVED: u64 = 1 << 50;
 
 /// Bytes of one local hour, by device.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,9 +112,13 @@ impl Store {
         Ok(hours)
     }
 
-    /// Fills missing hostnames with the names the router knows; returns the
-    /// devices that changed.
-    pub fn fill_hostnames(&mut self, clients: &[RouterClient]) -> Result<Vec<Device>, StoreError> {
+    /// Fills missing hostnames with the names the router knows, and the type
+    /// `guess` reads from such a name; returns the devices that changed.
+    pub fn fill_hostnames(
+        &mut self,
+        clients: &[RouterClient],
+        guess: impl Fn(&str) -> TypeGuess,
+    ) -> Result<Vec<Device>, StoreError> {
         let tx = self.conn.transaction()?;
         let mut changed = Vec::new();
         for c in clients {
@@ -122,9 +126,18 @@ impl Store {
             let Some(id) = resolve_mac(&tx, &c.mac)? else {
                 continue;
             };
+            let guess = guess(name);
             let n = tx.execute(
-                "UPDATE devices SET hostname = ?2 WHERE id = ?1 AND hostname IS NULL",
-                params![id.0, name],
+                &format!(
+                    "UPDATE devices SET hostname = ?2, {} WHERE id = ?1 AND hostname IS NULL",
+                    crate::devices::SET_BETTER_TYPE
+                ),
+                params![
+                    id.0,
+                    name,
+                    enum_to_sql(&guess.device_type),
+                    guess.source as i64
+                ],
             )?;
             if n > 0 {
                 changed.push(crate::devices::get(&tx, id)?);
@@ -139,7 +152,7 @@ type SliceRows = (HourSlice, Vec<(i64, ByteCounts)>);
 
 /// Splits each device's bytes over the slices by their length. The parts of a
 /// device always add up to its total.
-fn spread(moved: &BTreeMap<i64, ByteCounts>, slices: &[HourSlice]) -> Vec<SliceRows> {
+pub(crate) fn spread(moved: &BTreeMap<i64, ByteCounts>, slices: &[HourSlice]) -> Vec<SliceRows> {
     let total: i64 = slices.iter().map(|s| s.ms).sum();
     let mut done = 0;
     let mut out = Vec::new();
@@ -179,7 +192,7 @@ fn spread(moved: &BTreeMap<i64, ByteCounts>, slices: &[HourSlice]) -> Vec<SliceR
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lanhawk_core::{DeviceType, Observation, ObservationSource, RollupBucket};
+    use lanhawk_core::{DeviceType, Observation, ObservationSource, RollupBucket, TypeSource};
 
     const H: i64 = 3_600_000;
     const D: i64 = 24 * H;
@@ -193,10 +206,10 @@ mod tests {
             ip: "192.168.1.9".parse().unwrap(),
             hostname: None,
             vendor: None,
-            type_hint: None,
+            type_hint: TypeGuess::UNKNOWN,
             source: ObservationSource::Arp,
         };
-        s.observe(&obs, DeviceType::Unknown, Timestamp(0))
+        s.observe(&obs, TypeGuess::UNKNOWN, Timestamp(0))
             .unwrap()
             .device
             .id
@@ -305,6 +318,8 @@ mod tests {
             .unwrap();
         let days: Vec<_> = days.iter().map(|p| (p.start.0, p.bytes_in)).collect();
         assert_eq!(days, [(0, 600), (D, 401)]);
+        // One byte over three hours: two of them have nothing to report.
+        assert_eq!(poll(&mut s, D + 4 * H, &[c(PHONE, 1_002, 0)]).len(), 1);
     }
 
     #[test]
@@ -362,13 +377,23 @@ mod tests {
         let mut s = Store::open_in_memory().unwrap();
         let phone = device(&mut s, PHONE);
         let name = |n: &str| RouterClient {
+            online: true,
             mac: PHONE,
             ip: None,
             name: Some(n.into()),
         };
-        let changed = s.fill_hostnames(&[name("pixel")]).unwrap();
+        let guess = |n: &str| {
+            assert_eq!(n, "pixel");
+            TypeGuess {
+                device_type: DeviceType::Phone,
+                source: TypeSource::Hostname,
+            }
+        };
+        let changed = s.fill_hostnames(&[name("pixel")], guess).unwrap();
         assert_eq!(changed[0].id, phone);
         assert_eq!(changed[0].hostname.as_deref(), Some("pixel"));
-        assert!(s.fill_hostnames(&[name("other")]).unwrap().is_empty());
+        assert_eq!(changed[0].device_type, DeviceType::Phone);
+        let other = s.fill_hostnames(&[name("other")], |_| TypeGuess::UNKNOWN);
+        assert!(other.unwrap().is_empty());
     }
 }

@@ -1,7 +1,9 @@
 //! The helper's main loop: store, discovery, IPC server.
 
-use crate::handlers::{Handlers, SharedEngine};
+use crate::engine::{SharedEngine, with_engine};
+use crate::handlers::Handlers;
 use crate::metrics::{self, LiveLease};
+use crate::plan;
 use crate::router::{self, Lan, RouterControl, Watcher};
 use crate::speed::{self, SpeedControl};
 use crate::update::Updater;
@@ -10,7 +12,7 @@ use lanhawk_core::Event;
 use lanhawk_ipc::win::{PIPE_NAME, bind};
 use lanhawk_metrics::probe::ProbeTargets;
 use lanhawk_metrics::speed::cloudflare::CloudflareServer;
-use lanhawk_scan::win::Scanner;
+use lanhawk_scan::win::{NetworkGate, Scanner};
 use lanhawk_scan::{DiscoveryEngine, ScanReport};
 use lanhawk_store::Store;
 use std::io;
@@ -19,13 +21,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, watch};
-use tokio::time::Instant;
 
-/// How often to check whether a sweep is due; the interval itself is a setting.
-const SCAN_CHECK: Duration = Duration::from_secs(5);
 const EVENT_BUFFER: usize = 1024;
-/// How long shutdown waits for the final usage flush.
-const USAGE_FLUSH_GRACE: Duration = Duration::from_secs(5);
+/// How long shutdown waits for a task that still has something to do.
+const STOP_GRACE: Duration = Duration::from_secs(5);
 
 /// `updater` is `None` outside the installed service.
 pub async fn run(
@@ -40,10 +39,12 @@ pub async fn run(
     tracing::info!(db = %db.display(), "store open");
 
     let settings = Arc::new(RwLock::new(store.settings().map_err(io::Error::other)?));
+    let gate = NetworkGate::new(store.network_answers().map_err(io::Error::other)?);
+    let first_start = store.list_devices().map_err(io::Error::other)?.is_empty();
     let (events, _) = broadcast::channel(EVENT_BUFFER);
     let engine: SharedEngine = Arc::new(Mutex::new({
         let mut engine = DiscoveryEngine::new(store);
-        engine.start_baseline();
+        engine.start_baseline(first_start);
         engine
     }));
     let lease = Arc::new(LiveLease::default());
@@ -70,6 +71,7 @@ pub async fn run(
             settings.clone(),
             usage_state.clone(),
             router.clone(),
+            gate.clone(),
         )
         .with_updater(updater),
     );
@@ -78,8 +80,10 @@ pub async fn run(
     let mut ipc = tokio::spawn(listener.run(handlers.clone(), shutdown.clone()));
     tracing::info!(pipe = PIPE_NAME, "ipc listening");
 
-    let (scanner, mut partials) = Scanner::start().await?;
-    let scanner = Arc::new(scanner);
+    let mut networks = gate.subscribe();
+    let scanner = Arc::new(Scanner::new(gate.clone()));
+    // The first pings need the gateway.
+    scanner.look().await;
     let targets = {
         let (scanner, settings) = (scanner.clone(), settings.clone());
         move || {
@@ -91,16 +95,17 @@ pub async fn run(
             ProbeTargets::from_network(&scanner.gateways(), &scanner.dns_servers(), custom)
         }
     };
-    let mut usage_task = tokio::spawn(usage::run(
+    let usage_task = tokio::spawn(usage::run(
         engine.clone(),
         events.clone(),
         usage_state,
         shutdown.clone(),
     ));
-    let router_gateways = {
-        let scanner = scanner.clone();
-        move || scanner.gateways()
-    };
+    let router_task = tokio::spawn(router::run(
+        Watcher::new(router, Lan, engine.clone(), settings.clone()),
+        gate.clone(),
+        shutdown.clone(),
+    ));
     let mut background = vec![
         tokio::spawn(metrics::run(
             engine.clone(),
@@ -109,9 +114,10 @@ pub async fn run(
             targets,
             shutdown.clone(),
         )),
-        tokio::spawn(router::run(
-            Watcher::new(router, Lan, engine.clone(), settings.clone()),
-            router_gateways,
+        tokio::spawn(plan::run(
+            engine.clone(),
+            events.clone(),
+            settings.clone(),
             shutdown.clone(),
         )),
     ];
@@ -123,32 +129,25 @@ pub async fn run(
             shutdown.clone(),
         )));
     }
-    // Sweeps run as their own task so partial reports and Stop are handled
-    // while a sweep (up to ~50 s on a /22) is in flight.
-    let (swept_tx, mut swept) = mpsc::channel::<ScanReport>(1);
-    let mut sweep_task: Option<tokio::task::JoinHandle<()>> = None;
-    let mut last_sweep: Option<Instant> = None;
-    let mut tick = tokio::time::interval(SCAN_CHECK);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let (reports_tx, mut reports) = mpsc::channel::<ScanReport>(64);
+    background.push({
+        let (scanner, settings) = (scanner.clone(), settings.clone());
+        let every = move || {
+            let s = settings.read().unwrap_or_else(|p| p.into_inner());
+            Duration::from_secs(s.scan_interval_secs.into())
+        };
+        tokio::spawn(async move { scanner.run(every, reports_tx).await })
+    });
     let result = loop {
         tokio::select! {
-            now = tick.tick() => {
-                let every = settings.read().unwrap_or_else(|p| p.into_inner()).scan_interval_secs;
-                let due = last_sweep.is_none_or(|t| now - t >= Duration::from_secs(every.into()));
-                if due && sweep_task.as_ref().is_none_or(|t| t.is_finished()) {
-                    last_sweep = Some(now);
-                    let (sc, tx) = (scanner.clone(), swept_tx.clone());
-                    sweep_task = Some(tokio::spawn(async move {
-                        let _ = tx.send(sc.sweep().await).await;
-                    }));
-                }
-            }
-            Some(report) = swept.recv() => {
-                tracing::debug!(found = report.observations.len(), "sweep done");
-                apply(&engine, &events, report, scanner.gateways()).await;
-            }
-            Some(report) = partials.recv() => {
-                apply(&engine, &events, report, scanner.gateways()).await;
+            report = reports.recv() => match report {
+                Some(report) => apply(&engine, &events, report, scanner.gateways()).await,
+                // Like the pipe below: a restart beats going on without it.
+                None => break Err(io::Error::other("the scanner ended")),
+            },
+            Ok(()) = networks.changed() => {
+                let now = networks.borrow_and_update().clone();
+                let _ = events.send(Event::Networks(now));
             }
             r = &mut ipc => {
                 // The pipe is gone: exit non-zero so the SCM restarts us
@@ -162,16 +161,8 @@ pub async fn run(
             }
         }
     };
-    if let Some(t) = sweep_task {
-        t.abort();
-    }
-    // Usage does a final flush on shutdown; give it a moment.
-    if tokio::time::timeout(USAGE_FLUSH_GRACE, &mut usage_task)
-        .await
-        .is_err()
-    {
-        usage_task.abort();
-    }
+    // A last usage flush, and signing out of the router.
+    tokio::join!(finish(usage_task), finish(router_task));
     for t in background {
         t.abort();
     }
@@ -180,26 +171,25 @@ pub async fn run(
     result
 }
 
+/// Lets a task that saw the shutdown end by itself, but not for long.
+async fn finish(mut task: tokio::task::JoinHandle<()>) {
+    if tokio::time::timeout(STOP_GRACE, &mut task).await.is_err() {
+        task.abort();
+    }
+}
+
 async fn apply(
     engine: &SharedEngine,
     events: &broadcast::Sender<Event>,
     report: ScanReport,
     gateways: Vec<IpAddr>,
 ) {
-    let engine = engine.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        let mut eng = engine.lock().unwrap_or_else(|p| p.into_inner());
+    let news = with_engine(engine, "applying a scan report", move |eng| {
         eng.set_gateways(gateways);
         eng.apply(&report)
     })
     .await;
-    match result {
-        Ok(Ok(evs)) => {
-            for e in evs {
-                let _ = events.send(e);
-            }
-        }
-        Ok(Err(e)) => tracing::error!(error = %e, "applying scan report failed"),
-        Err(e) => tracing::error!(error = %e, "scan apply task panicked"),
+    for e in news.unwrap_or_default() {
+        let _ = events.send(e);
     }
 }

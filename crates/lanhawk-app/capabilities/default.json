@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "Main window permissions. Kept minimal; add only what features need.",
   "windows": ["main"],
-  "permissions": ["core:default", "notification:default"]
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
 }

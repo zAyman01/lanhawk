@@ -1,11 +1,12 @@
 //! Tauri commands called by the UI. Errors cross as plain strings.
 
 use crate::backend::{AppBackend, HelperState};
+use crate::shell;
 use crate::update::{UpdateStatus, Updates};
 use lanhawk_core::{
-    AppId, Device, DeviceId, DeviceUsage, RollupBucket, RouterCredentials, RouterStatus, Sample,
-    SampleRollup, Settings, SpeedTest, Timestamp, UsagePoint, UsageRange, UsageSeries,
-    UsageSummary,
+    Alert, AppId, DataPlan, Device, DeviceId, DeviceType, DeviceUsage, GatewayInfo, InternetUsage,
+    Network, Outage, RollupBucket, RouterCredentials, RouterStatus, Sample, SampleRollup, Settings,
+    SpeedTest, Timestamp, UsagePoint, UsageRange, UsageSeries, UsageSummary,
 };
 use lanhawk_ipc::{Command, Reply};
 use lanhawk_wifi::WifiStatus;
@@ -111,6 +112,55 @@ pub async fn merge_devices(b: Backend<'_>, from: i64, into: i64) -> Res<Device> 
     device(&b, cmd).await
 }
 
+/// `None` goes back to the automatic guess.
+#[tauri::command]
+pub async fn set_device_type(
+    b: Backend<'_>,
+    id: i64,
+    device_type: Option<DeviceType>,
+) -> Res<Device> {
+    let id = DeviceId(id);
+    device(&b, Command::SetDeviceType { id, device_type }).await
+}
+
+/// Deletes an offline device and its history.
+#[tauri::command]
+pub async fn forget_device(b: Backend<'_>, id: i64) -> Res<()> {
+    done(&b, Command::ForgetDevice { id: DeviceId(id) }).await
+}
+
+/// Sends a Wake-on-LAN packet. Nothing tells whether the device heard it.
+#[tauri::command]
+pub async fn wake_device(b: Backend<'_>, id: i64) -> Res<()> {
+    done(&b, Command::WakeDevice { id: DeviceId(id) }).await
+}
+
+/// Alerts raised in a period, newest first.
+#[tauri::command]
+pub async fn alerts(b: Backend<'_>, from: i64, to: i64) -> Res<Vec<Alert>> {
+    let cmd = Command::Alerts {
+        from: Timestamp(from),
+        to: Timestamp(to),
+    };
+    match b.request(cmd).await? {
+        Reply::Alerts(a) => Ok(a),
+        r => Err(unexpected(r)),
+    }
+}
+
+/// Outages that touch a period, newest first.
+#[tauri::command]
+pub async fn outages(b: Backend<'_>, from: i64, to: i64) -> Res<Vec<Outage>> {
+    let cmd = Command::Outages {
+        from: Timestamp(from),
+        to: Timestamp(to),
+    };
+    match b.request(cmd).await? {
+        Reply::Outages(o) => Ok(o),
+        r => Err(unexpected(r)),
+    }
+}
+
 /// Turns live data on while the Metrics or Wi-Fi view is open.
 #[tauri::command]
 pub fn set_live(b: Backend<'_>, on: bool) {
@@ -212,12 +262,74 @@ pub async fn usage_app(b: Backend<'_>, app: i64, range: UsageRange) -> Res<Vec<U
     }
 }
 
+/// What the whole network, or this PC alone, exchanged with the internet.
+#[tauri::command]
+pub async fn internet_usage(b: Backend<'_>, range: UsageRange) -> Res<InternetUsage> {
+    match b.request(Command::InternetUsage { range }).await? {
+        Reply::InternetUsage(u) => Ok(u),
+        r => Err(unexpected(r)),
+    }
+}
+
+async fn plan(b: &AppBackend, cmd: Command) -> Res<DataPlan> {
+    match b.request(cmd).await? {
+        Reply::DataPlan(p) => Ok(*p),
+        r => Err(unexpected(r)),
+    }
+}
+
+#[tauri::command]
+pub async fn data_plan(b: Backend<'_>) -> Res<DataPlan> {
+    plan(&b, Command::DataPlan).await
+}
+
+/// What the provider counted so far; `None` goes back to Lanhawk's own count.
+#[tauri::command]
+pub async fn set_data_used(b: Backend<'_>, used: Option<u64>) -> Res<DataPlan> {
+    plan(&b, Command::SetDataUsed { used }).await
+}
+
 #[tauri::command]
 pub async fn router_status(b: Backend<'_>) -> Res<RouterStatus> {
     match b.request(Command::RouterStatus).await? {
         Reply::RouterStatus(s) => Ok(*s),
         r => Err(unexpected(r)),
     }
+}
+
+#[tauri::command]
+pub async fn networks(b: Backend<'_>) -> Res<Vec<Network>> {
+    match b.request(Command::Networks).await? {
+        Reply::Networks(n) => Ok(n),
+        r => Err(unexpected(r)),
+    }
+}
+
+#[tauri::command]
+pub async fn answer_network(b: Backend<'_>, gateway: GatewayInfo, scan: bool) -> Res<()> {
+    done(&b, Command::AnswerNetwork { gateway, scan }).await
+}
+
+/// Opens the router's own page in the browser.
+#[tauri::command]
+pub async fn open_router_page(app: AppHandle, b: Backend<'_>) -> Res<()> {
+    let status = router_status(b).await?;
+    // The user opens it, so this works on a network that is not scanned too.
+    let gateway = match status.gateway {
+        Some(ip) => ip,
+        None => tauri::async_runtime::spawn_blocking(lanhawk_scan::win::gateway)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("This PC is not connected to a router.")?
+            .into(),
+    };
+    let page = shell::router_page(gateway, status.admin_page);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.run_on_main_thread(move || {
+        let _ = tx.send(shell::open(&page));
+    })
+    .map_err(|e| e.to_string())?;
+    rx.await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -312,35 +424,13 @@ pub async fn wifi_snapshot() -> Res<WifiStatus> {
 /// Opens Settings > Privacy > Location, where Wi-Fi details are allowed.
 #[tauri::command]
 pub fn open_location_settings() -> Res<()> {
-    use windows::Win32::UI::Shell::ShellExecuteW;
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    use windows::core::{PCWSTR, w};
-
-    // SAFETY: static strings; no window handle is passed.
-    let code = unsafe {
-        ShellExecuteW(
-            None,
-            w!("open"),
-            w!("ms-settings:privacy-location"),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    match code.0 as isize {
-        c if c > 32 => Ok(()),
-        c => Err(format!("Could not open location settings (code {c}).")),
-    }
+    shell::open("ms-settings:privacy-location")
 }
 
 /// Re-registers the helper service via an elevation prompt. The backend's
 /// retry loop reconnects once it is running.
 #[tauri::command]
 pub fn repair_helper() -> Res<()> {
-    use windows::Win32::UI::Shell::ShellExecuteW;
-    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
-    use windows::core::{HSTRING, PCWSTR, w};
-
     // Record this user as the one allowed on the pipe, whoever approves the
     // elevation prompt.
     let sid = lanhawk_ipc::win::current_user_sid().map_err(|e| e.to_string())?;
@@ -349,23 +439,7 @@ pub fn repair_helper() -> Res<()> {
     if !helper.exists() {
         return Err("The background service program is missing. Reinstall Lanhawk.".into());
     }
-    // SAFETY: all strings outlive the call; no window handle is passed.
-    let code = unsafe {
-        ShellExecuteW(
-            None,
-            w!("runas"),
-            &HSTRING::from(helper.as_os_str()),
-            &HSTRING::from(format!("repair --user-sid {sid}")),
-            PCWSTR::null(),
-            SW_HIDE,
-        )
-    };
-    // Values above 32 mean success; 5 is a declined elevation prompt.
-    match code.0 as isize {
-        c if c > 32 => Ok(()),
-        5 => Err("Repair needs administrator approval.".into()),
-        c => Err(format!("Could not start repair (code {c}).")),
-    }
+    shell::run_elevated(&helper, &format!("repair --user-sid {sid}"))
 }
 
 #[tauri::command]

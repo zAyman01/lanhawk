@@ -11,6 +11,9 @@ export type DeviceType =
   | "speaker"
   | "camera"
   | "console"
+  | "watch"
+  | "server"
+  | "network"
   | "iot"
   | "unknown";
 
@@ -22,6 +25,8 @@ export interface Device {
   hostname: string | null;
   vendor: string | null;
   device_type: DeviceType;
+  /** The user chose the type; guesses no longer change it. */
+  type_by_user: boolean;
   first_seen: number;
   last_seen: number;
   online: boolean;
@@ -31,14 +36,34 @@ export interface Device {
   merged_into: number | null;
 }
 
-export type AlertKind = "new_device" | "untrusted_online";
+export type AlertKind =
+  | "new_device"
+  | "untrusted_online"
+  | "internet_down"
+  /** `value` is the length of the outage in ms. */
+  | "internet_back"
+  /** `value` is the share of the data plan used, in percent. */
+  | "data_limit";
 
 export interface Alert {
   id: number;
   ts: number;
-  device: number;
+  /** null when the alert is about the network, not a device. */
+  device: number | null;
   kind: AlertKind;
+  value: number | null;
   shown: boolean;
+}
+
+/** "router" when the router was silent too, not only the internet behind it. */
+export type OutageScope = "internet" | "router";
+
+export interface Outage {
+  id: number;
+  start: number;
+  /** null while it lasts. */
+  end: number | null;
+  scope: OutageScope;
 }
 
 export type LanEvent =
@@ -47,13 +72,18 @@ export type LanEvent =
   | { type: "device_lost"; data: { id: number; at: number } }
   | { type: "device_updated"; data: Device }
   | { type: "devices_merged"; data: { from: number; into: number } }
+  | { type: "device_forgotten"; data: { id: number } }
   | { type: "alert"; data: Alert }
   | { type: "sample"; data: Sample }
   | { type: "speed_test_progress"; data: SpeedTestProgress }
   | { type: "speed_test_done"; data: SpeedTestOutcome }
   | { type: "usage_tick"; data: UsageTick }
   | { type: "device_usage_tick"; data: DeviceUsageTick }
-  | { type: "router_status"; data: RouterStatus };
+  | { type: "router_status"; data: RouterStatus }
+  | { type: "outage"; data: Outage }
+  | { type: "internet_tick"; data: InternetTick }
+  | { type: "data_plan"; data: DataPlan }
+  | { type: "networks"; data: Network[] };
 
 export type FallbackReason =
   | { type: "not_running" }
@@ -139,15 +169,24 @@ export interface Settings {
   router_adapter: AdapterKind | null;
   notify_new_device: boolean;
   notify_untrusted: boolean;
+  notify_internet: boolean;
+  notify_data_limit: boolean;
   check_updates: boolean;
+  /** Monthly data plan in GB (10^9 bytes); null means unlimited. */
+  data_limit_gb: number | null;
+  /** Day of the month the plan renews, 1 to 31. */
+  data_cycle_day: number;
 }
 
 // Wi-Fi (lanhawk-wifi).
 export type Band = "2.4" | "5" | "6";
 
+export type WifiSecurity = "open" | "enhanced_open" | "wep" | "wpa" | "wpa2" | "wpa3" | "unknown";
+
 export interface WifiLink {
   ssid: string | null;
   bssid: string;
+  security: WifiSecurity;
   band: Band | null;
   channel: number | null;
   signal_dbm: number;
@@ -170,7 +209,8 @@ export interface ChannelLoad {
   band: Band;
   channel: number;
   networks: number;
-  overlapping: number;
+  /** Other people's networks that share airtime with this channel. */
+  others: number;
   strongest_dbm: number;
 }
 
@@ -178,6 +218,8 @@ export interface WifiSnapshot {
   link: WifiLink | null;
   nearby: WifiNetwork[];
   congestion: ChannelLoad[];
+  /** The least crowded channel by band: the one in use when none is better. */
+  best: Partial<Record<Band, number>>;
 }
 
 export type WifiStatus =
@@ -240,9 +282,40 @@ export interface UsageTick {
   other: ByteCounts;
 }
 
+/** Who counted internet traffic: the router, or this PC for itself only. */
+export type DataSource = "router" | "this_pc";
+
+export interface InternetUsage {
+  source: DataSource;
+  points: UsagePoint[];
+}
+
+export interface InternetTick {
+  source: DataSource;
+  /** Start of the local hour the bytes belong to. */
+  hour: number;
+  bytes_in: number;
+  bytes_out: number;
+}
+
+/** Internet use in the current cycle of the data plan. */
+export interface DataPlan {
+  source: DataSource;
+  /** First day of the cycle, and first day of the next one. */
+  start: number;
+  end: number;
+  /** Bytes in + out, including the user's correction. */
+  used: number;
+  limit: number | null;
+  /** The user told us what the provider counted in this cycle. */
+  corrected: boolean;
+  /** Counted bytes by local day, oldest first, days with data only. */
+  days: UsagePoint[];
+}
+
 // Router (crates/lanhawk-core/src/router.rs).
 
-export type AdapterKind = "openwrt" | "snmp" | "upnp_igd" | "passive";
+export type AdapterKind = "ssh" | "fritzbox" | "mikrotik" | "zte" | "snmp" | "upnp_igd" | "passive";
 
 export interface Capabilities {
   list_clients: boolean;
@@ -263,7 +336,10 @@ export type RouterCredentials =
   | {
       type: "snmp_user";
       data: { username: string; auth: SnmpAuth; password: string; privacy: string | null };
-    };
+    }
+  | { type: "fritzbox"; data: { username: string; password: string } }
+  | { type: "mikrotik"; data: { username: string; password: string; port: number; tls: boolean } }
+  | { type: "zte"; data: { username: string; password: string } };
 
 export interface DetectedAdapter {
   kind: AdapterKind;
@@ -279,6 +355,35 @@ export interface WanRate {
   up_bps: number;
 }
 
+export type PortProtocol = "tcp" | "udp" | "both";
+
+/** A port the router passes from the internet to a device. */
+export interface PortForward {
+  protocol: PortProtocol;
+  /** First and last port open to the internet; the same for a single one. */
+  external: [number, number];
+  /** The device's port; the first one of a range. */
+  internal_port: number;
+  internal_ip: string | null;
+  description: string;
+  enabled: boolean;
+}
+
+/** A network is known by its default gateway. */
+export interface GatewayInfo {
+  ip: string;
+  mac: string;
+}
+
+/** A network this PC is on now. */
+export interface Network {
+  gateway: GatewayInfo;
+  /** Names of this PC's adapters that connect to it. */
+  adapters: string[];
+  /** Whether the user lets Lanhawk scan it; null without an answer. */
+  scan: boolean | null;
+}
+
 export interface RouterStatus {
   gateway: string | null;
   checking: boolean;
@@ -287,7 +392,19 @@ export interface RouterStatus {
   detected: DetectedAdapter[];
   /** The adapter the saved login belongs to. */
   login: AdapterKind | null;
+  /** Who the router's network card is registered to. */
+  maker: string | null;
   model: string | null;
+  firmware: string | null;
+  uptime_secs: number | null;
+  /** The address the router has on the internet side. */
+  external_ip: string | null;
+  /** null when the router does not tell. */
+  port_forwards: PortForward[] | null;
+  /** "http" only without encryption; null when no page was found. */
+  admin_page: "http" | "https" | null;
+  /** The router answers SNMP to anyone who says "public". */
+  snmp_public: boolean;
   clients: number | null;
   wan: WanRate | null;
   hint: RouterHint | null;

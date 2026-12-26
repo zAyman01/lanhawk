@@ -45,6 +45,31 @@ pub fn range_start(now: &ZonedDateTime, range: UsageRange) -> Timestamp {
     midnight(now.time_zone(), date)
 }
 
+/// The data plan cycle containing `now`: from the last renewal day to the next
+/// one, both at local midnight. A renewal day past the end of a month means
+/// its last day.
+pub fn plan_cycle(now: &ZonedDateTime, renewal_day: u8) -> (Timestamp, Timestamp) {
+    let this_month = now.date().first_of_month();
+    let renewal = |months: i64| {
+        let month = this_month
+            .checked_add(Span::new().months(months))
+            .unwrap_or(this_month);
+        let day = i8::try_from(renewal_day)
+            .unwrap_or(i8::MAX)
+            .clamp(1, month.days_in_month());
+        month.with().day(day).build().unwrap_or(month)
+    };
+    let (start, end) = if now.date() >= renewal(0) {
+        (renewal(0), renewal(1))
+    } else {
+        (renewal(-1), renewal(0))
+    };
+    (
+        midnight(now.time_zone(), start),
+        midnight(now.time_zone(), end),
+    )
+}
+
 /// The local clock hours between two instants, oldest first. At least one
 /// slice, even for an empty interval.
 pub fn split_hours(from: Timestamp, to: &ZonedDateTime) -> Vec<HourSlice> {
@@ -123,6 +148,30 @@ mod tests {
             range_start(&now, UsageRange::Month),
             ms("2026-10-26T00:00:00Z")
         );
+    }
+
+    #[test]
+    fn plan_cycle_runs_between_renewal_days() {
+        let cycle = |mo, d, renewal| plan_cycle(&at(0, 2026, mo, d, 15, 0, 0), renewal);
+        let days = |from: &str, to: &str| {
+            (
+                ms(&format!("{from}T00:00:00Z")),
+                ms(&format!("{to}T00:00:00Z")),
+            )
+        };
+        assert_eq!(cycle(12, 23, 1), days("2026-12-01", "2027-01-01"));
+        assert_eq!(cycle(12, 23, 23), days("2026-12-23", "2027-01-23"));
+        assert_eq!(cycle(1, 5, 20), days("2025-12-20", "2026-01-20"));
+        // Short months renew on their last day.
+        assert_eq!(cycle(2, 10, 31), days("2026-01-31", "2026-02-28"));
+        assert_eq!(cycle(2, 28, 31), days("2026-02-28", "2026-03-31"));
+        assert_eq!(cycle(4, 29, 31), days("2026-03-31", "2026-04-30"));
+    }
+
+    #[test]
+    fn plan_cycle_starts_at_local_midnight() {
+        let now = at(19_800, 2026, 11, 24, 0, 10, 0);
+        assert_eq!(plan_cycle(&now, 24).0, ms("2026-11-23T18:30:00Z"));
     }
 
     #[test]

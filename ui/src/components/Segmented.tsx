@@ -37,7 +37,11 @@ export function Segmented<T extends string>({ label, options, value, onChange }:
               move(i, -1);
             }
           }}
-          className={`rounded-md px-3 py-1 ${value === o.id ? "bg-surface text-fg shadow-sm" : "text-muted hover:text-fg"}`}
+          className={`relative rounded-md px-3 py-1 ${
+            value === o.id
+              ? "bg-surface text-fg shadow-sm after:absolute after:inset-x-0 after:bottom-0 after:mx-auto after:h-0.5 after:w-4 after:rounded-full after:bg-accent"
+              : "text-muted hover:text-fg"
+          }`}
         >
           {o.label}
         </button>

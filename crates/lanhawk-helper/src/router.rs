@@ -1,16 +1,21 @@
 //! Watches the default gateway: detects what it is, keeps one adapter
-//! connected, and turns its counters into per-device usage (spec 3.2, 4.4).
+//! connected, and turns its counters into usage per device and for the whole
+//! network (spec 3.2, 4.4).
 
-use crate::handlers::SharedEngine;
+use crate::engine::{SharedEngine, with_engine};
 use crate::secrets::{Entry, KeyPair, Secrets};
 use async_trait::async_trait;
 use lanhawk_core::{
-    AdapterKind, DetectedAdapter, DeviceUsageTick, Event, Mac, RouterCredentials, RouterHint,
-    RouterStatus, Settings, Timestamp, WanCounters, WanRate,
+    AdapterKind, DeviceUsageTick, Event, Mac, RouterClient, RouterCredentials, RouterHint,
+    RouterStatus, Settings, Timestamp, TrafficCounter, WanCounters, WanRate,
 };
 use lanhawk_ipc::IpcError;
-use lanhawk_router::{GatewayInfo, Login, RouterAdapter, RouterError, RouterReading, choose};
-use lanhawk_store::StoreError;
+use lanhawk_router::{
+    Detection, GatewayInfo, Login, RouterAdapter, RouterError, RouterReading, choose,
+};
+#[cfg(windows)]
+use lanhawk_scan::win::NetworkGate;
+use lanhawk_store::{Store, StoreError};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
@@ -20,6 +25,7 @@ use tokio::time::{Instant, timeout};
 /// Device counters are read this often (spec 4.4).
 pub const POLL_EVERY: Duration = Duration::from_secs(60);
 const POLL_TIMEOUT: Duration = Duration::from_secs(20);
+const SIGN_OUT_TIMEOUT: Duration = Duration::from_secs(3);
 /// A router that offers nothing, or keeps failing, is looked at again.
 const REDETECT_EVERY: Duration = Duration::from_secs(30 * 60);
 
@@ -102,7 +108,7 @@ impl RouterControl {
         if let Some(k) = lock(&self.secrets).get(router).key {
             return Ok(k.public);
         }
-        let (private, public) = lanhawk_router::openwrt::generate_key().map_err(|e| {
+        let (private, public) = lanhawk_router::ssh::generate_key().map_err(|e| {
             tracing::error!(error = %e, "creating an SSH key failed");
             IpcError::Internal
         })?;
@@ -127,10 +133,24 @@ impl RouterControl {
     }
 }
 
+/// Runs code that reads what a router answered. That can be anything, so a
+/// panic there ends only this one round (`None`), not the watcher.
+async fn contained<T>(work: impl Future<Output = T>) -> Option<T> {
+    let mut work = std::pin::pin!(work);
+    std::future::poll_fn(|cx| {
+        let step = std::panic::AssertUnwindSafe(|| work.as_mut().poll(cx));
+        match std::panic::catch_unwind(step) {
+            Ok(p) => p.map(Some),
+            Err(_) => std::task::Poll::Ready(None),
+        }
+    })
+    .await
+}
+
 /// The router side, replaceable in tests.
 #[async_trait]
 pub trait Network: Send + Sync {
-    async fn detect(&self, gw: &GatewayInfo) -> Vec<DetectedAdapter>;
+    async fn detect(&self, gw: &GatewayInfo) -> Detection;
     fn create(
         &self,
         kind: AdapterKind,
@@ -144,7 +164,7 @@ pub struct Lan;
 
 #[async_trait]
 impl Network for Lan {
-    async fn detect(&self, gw: &GatewayInfo) -> Vec<DetectedAdapter> {
+    async fn detect(&self, gw: &GatewayInfo) -> Detection {
         lanhawk_router::detect(gw).await
     }
 
@@ -205,6 +225,7 @@ impl<N: Network> Watcher<N> {
         if changed {
             self.gateway = gateway;
             *lock(&self.ctl.gateway) = gateway;
+            // Not signed out: another router has that address now.
             self.active = None;
             self.detected_at = None;
             self.ctl.publish(|s| {
@@ -229,9 +250,21 @@ impl<N: Network> Watcher<N> {
         self.poll(&gw).await;
     }
 
+    /// Signs out of the router. Some let only one user in at a time.
+    async fn close(&mut self) {
+        if let Some(mut active) = self.active.take()
+            && timeout(SIGN_OUT_TIMEOUT, active.adapter.close())
+                .await
+                .is_err()
+        {
+            tracing::debug!("signing out of the router timed out");
+        }
+    }
+
     async fn connect(&mut self, gw: &GatewayInfo) {
         self.ctl.publish(|s| s.checking = true);
-        let detected = self.net.detect(gw).await;
+        self.close().await;
+        let found = contained(self.net.detect(gw)).await.unwrap_or_default();
         self.detected_at = Some(Instant::now());
         self.failing = false;
         self.wan = None;
@@ -243,8 +276,13 @@ impl<N: Network> Watcher<N> {
             .unwrap_or_else(|p| p.into_inner())
             .router_adapter;
         let saved = login.as_ref().map(|l| l.credentials.adapter());
-        let choice = choose(&detected, saved, forced);
-        tracing::info!(adapter = ?choice.kind, found = detected.len(), "router checked");
+        let choice = choose(&found.adapters, saved, forced);
+        tracing::info!(
+            adapter = ?choice.kind,
+            maker = found.maker.as_deref(),
+            found = found.adapters.len(),
+            "router checked"
+        );
         let credentials = login.as_ref().map(|l| l.credentials.clone());
         let created = self.net.create(choice.kind, gw, login);
         let error = created.as_ref().err().map(ToString::to_string);
@@ -259,7 +297,10 @@ impl<N: Network> Watcher<N> {
                 // The first poll follows at once and ends the check.
                 checking: error.is_none(),
                 adapter: choice.kind,
-                detected,
+                detected: found.adapters,
+                maker: found.maker,
+                admin_page: found.admin_page,
+                snmp_public: found.snmp_public,
                 login: saved,
                 hint: choice.wants_login.then_some(RouterHint::AddLogin),
                 error,
@@ -272,9 +313,11 @@ impl<N: Network> Watcher<N> {
         let Some(active) = &mut self.active else {
             return;
         };
-        let result = timeout(POLL_TIMEOUT, active.adapter.poll())
-            .await
-            .unwrap_or_else(|_| Err(RouterError::Unreachable("timed out".into())));
+        let result = match timeout(POLL_TIMEOUT, contained(active.adapter.poll())).await {
+            Ok(Some(r)) => r,
+            Ok(None) => Err(RouterError::Protocol("Lanhawk could not read it".into())),
+            Err(_) => Err(RouterError::Unreachable("timed out".into())),
+        };
         match result {
             Ok(reading) => {
                 self.pin_host_key(gw);
@@ -317,76 +360,76 @@ impl<N: Network> Watcher<N> {
     fn wan_rate(&mut self, now: Option<WanCounters>) -> Option<WanRate> {
         let at = Instant::now();
         let last = std::mem::replace(&mut self.wan, now.map(|c| (at, c)));
-        let ((t0, a), b) = (last?, now?);
+        let ((t0, before), now) = (last?, now?);
         let secs = at.duration_since(t0).as_secs_f64();
         if secs < 1.0 {
             return None;
         }
-        // A counter that went down restarted or wrapped: no rate this time.
-        let bps = |from: u64, to: u64| Some(to.checked_sub(from)? as f64 * 8.0 / secs);
-        Some(WanRate {
-            down_bps: bps(a.rx, b.rx)?,
-            up_bps: bps(a.tx, b.tx)?,
-        })
+        now.rate_since(&before, secs)
     }
 
     async fn apply(&mut self, gw: &GatewayInfo, r: RouterReading) {
-        let wan = self.wan_rate(r.wan);
+        let rate = self.wan_rate(r.wan);
         let now = Timestamp::now();
         let capabilities = r.capabilities();
-        let clients = r
-            .clients
-            .as_ref()
-            .map(|c| u32::try_from(c.len()).unwrap_or(u32::MAX));
+        let online = r.clients.as_ref().map(|c| {
+            let online = c.iter().filter(|c| c.online).count();
+            u32::try_from(online).unwrap_or(u32::MAX)
+        });
         let hint = if self.active.as_ref().is_some_and(|a| a.wants_login) {
             Some(RouterHint::AddLogin)
         } else {
             r.hint
         };
-        let model = r.model.clone();
-        if r.clients.is_some() || r.traffic.is_some() {
-            let (engine, router) = (self.engine.clone(), gw.mac);
-            let saved = tokio::task::spawn_blocking(move || record(&engine, router, r, now)).await;
-            match saved {
-                Ok(Ok(events)) => {
-                    for e in events {
-                        let _ = self.ctl.events.send(e);
-                    }
-                }
-                Ok(Err(e)) => tracing::error!(error = %e, "saving router data failed"),
-                Err(e) => tracing::error!(error = %e, "router save task panicked"),
-            }
+        let counted = Counted {
+            clients: r.clients.unwrap_or_default(),
+            traffic: r.traffic,
+            wan: r.wan,
+        };
+        let router = gw.mac;
+        let news = with_engine(&self.engine, "saving router data", move |eng| {
+            record(eng.registry_mut(), router, counted, now)
+        })
+        .await;
+        for e in news.unwrap_or_default() {
+            let _ = self.ctl.events.send(e);
         }
         self.ctl.publish(|s| {
             s.checking = false;
             s.error = None;
             s.capabilities = capabilities;
-            s.model = model;
-            s.clients = clients;
-            s.wan = wan;
+            s.model = r.model;
+            s.firmware = r.firmware;
+            s.uptime_secs = r.uptime_secs;
+            s.external_ip = r.external_ip;
+            s.port_forwards = r.port_forwards;
+            s.clients = online;
+            s.wan = rate;
             s.hint = hint;
             s.polled_at = Some(now);
         });
     }
 }
 
+/// The part of a reading that goes into the store.
+struct Counted {
+    clients: Vec<RouterClient>,
+    traffic: Option<Vec<TrafficCounter>>,
+    wan: Option<WanCounters>,
+}
+
 fn record(
-    engine: &SharedEngine,
+    store: &mut Store,
     router: Mac,
-    r: RouterReading,
+    r: Counted,
     now: Timestamp,
 ) -> Result<Vec<Event>, StoreError> {
-    let mut eng = engine.lock().unwrap_or_else(|p| p.into_inner());
-    let store = eng.registry_mut();
-    let mut events = Vec::new();
-    for d in store.fill_hostnames(&r.clients.unwrap_or_default())? {
-        events.push(Event::DeviceUpdated(d));
-    }
+    let zoned = jiff::ZonedDateTime::now();
+    let split = |from| lanhawk_usage::split_hours(from, &zoned);
+    let named = store.fill_hostnames(&r.clients, lanhawk_scan::typeguess::by_hostname)?;
+    let mut events: Vec<Event> = named.into_iter().map(Event::DeviceUpdated).collect();
     if let Some(traffic) = r.traffic {
-        let zoned = jiff::ZonedDateTime::now();
-        let hours = store.record_router_traffic(router, &traffic, now, |from| {
-            lanhawk_usage::split_hours(from, &zoned)
-        })?;
+        let hours = store.record_router_traffic(router, &traffic, now, split)?;
         events.extend(hours.into_iter().map(|h| {
             Event::DeviceUsageTick(DeviceUsageTick {
                 at: now,
@@ -395,69 +438,82 @@ fn record(
             })
         }));
     }
+    if let Some(wan) = r.wan {
+        let hours = store.record_router_internet(router, wan, now, split)?;
+        events.extend(hours.into_iter().map(Event::InternetTick));
+    }
     Ok(events)
 }
 
-/// Polls until `shutdown` turns true. `gateways` lists the default gateways.
+/// Ends when the router of `gateway` may no longer be asked.
 #[cfg(windows)]
-pub async fn run<N: Network>(
-    mut watcher: Watcher<N>,
-    gateways: impl Fn() -> Vec<std::net::IpAddr> + Send,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
-) {
-    let ctl = watcher.ctl.clone();
-    let mut tick = tokio::time::interval(POLL_EVERY);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        let again = tokio::select! {
-            _ = tick.tick() => false,
-            () = ctl.wake.notified() => true,
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    return;
-                }
-                continue;
-            }
-        };
-        let addresses = gateways();
-        // One lost ARP reply is not a network change: keep a router that is
-        // still the default gateway.
-        let gateway = match find_gateway(addresses.clone()).await {
-            None => watcher
-                .gateway
-                .filter(|g| addresses.contains(&std::net::IpAddr::V4(g.ip))),
-            found => found,
-        };
-        tokio::select! {
-            () = watcher.step(gateway, again) => {}
-            _ = shutdown.wait_for(|stop| *stop) => return,
+async fn refused(gate: &NetworkGate, gateway: Option<GatewayInfo>) {
+    let mut networks = gate.subscribe();
+    while gate.router(gateway) == Some(gateway) {
+        if networks.changed().await.is_err() {
+            return;
         }
     }
 }
 
-/// The first IPv4 gateway that answers ARP. Its MAC tells networks apart.
+/// Polls the router of a network that may be scanned, until `shutdown` turns
+/// true. The gate wakes it when that network changes.
 #[cfg(windows)]
-async fn find_gateway(gateways: Vec<std::net::IpAddr>) -> Option<GatewayInfo> {
-    use std::net::{IpAddr, Ipv4Addr};
-    tokio::task::spawn_blocking(move || {
-        gateways.into_iter().find_map(|ip| {
-            let IpAddr::V4(ip) = ip else { return None };
-            let mac = lanhawk_scan::win::iphlp::send_arp(ip, Ipv4Addr::UNSPECIFIED)?;
-            Some(GatewayInfo { ip, mac })
-        })
-    })
-    .await
-    .unwrap_or_default()
+pub async fn run<N: Network>(
+    mut watcher: Watcher<N>,
+    gate: Arc<NetworkGate>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    let ctl = watcher.ctl.clone();
+    let mut networks = gate.subscribe();
+    let mut tick = tokio::time::interval(POLL_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Kept while it is not certain which router is there.
+    let mut again = false;
+    loop {
+        let due = tokio::select! {
+            _ = tick.tick() => true,
+            () = ctl.wake.notified() => {
+                again = true;
+                true
+            }
+            Ok(()) = networks.changed() => false,
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break;
+                }
+                continue;
+            }
+        };
+        let Some(gateway) = gate.router(watcher.gateway) else {
+            continue;
+        };
+        if gateway != watcher.gateway {
+            // The user said no; that router is still there.
+            if watcher.gateway.is_some_and(|g| gate.is_here(g)) {
+                watcher.close().await;
+            }
+        } else if !due && !again {
+            continue;
+        }
+        tokio::select! {
+            () = watcher.step(gateway, again) => again = false,
+            // Whatever it was doing is not finished: start over later.
+            () = refused(&gate, gateway) => watcher.detected_at = None,
+            _ = shutdown.wait_for(|stop| *stop) => break,
+        }
+    }
+    watcher.close().await;
 }
 
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use lanhawk_core::{
-        DeviceType, Observation, ObservationSource, RouterClient, Secret, TrafficCounter,
+        AdminPage, DataSource, DetectedAdapter, DeviceId, Observation, ObservationSource,
+        PortForward, PortProtocol, Secret, TypeGuess,
     };
     use lanhawk_scan::DiscoveryEngine;
-    use lanhawk_store::Store;
     use std::collections::VecDeque;
     use std::net::Ipv4Addr;
 
@@ -480,6 +536,21 @@ mod tests {
         logins: OfferedLogins,
         polls: Arc<Mutex<VecDeque<Poll>>>,
         polled: Arc<Mutex<u32>>,
+        signed_out: Arc<Mutex<u32>>,
+        /// How long each poll takes.
+        slow: Arc<Mutex<Duration>>,
+        /// "detect" or "poll" panics once.
+        panic_in: Arc<Mutex<&'static str>>,
+    }
+
+    impl Fake {
+        fn maybe_panic(&self, place: &str) {
+            let hit = *lock(&self.panic_in) == place;
+            if hit {
+                *lock(&self.panic_in) = "";
+                panic!("a strange answer");
+            }
+        }
     }
 
     struct FakeAdapter(AdapterKind, Fake);
@@ -490,25 +561,37 @@ mod tests {
             self.0
         }
         fn host_key(&self) -> Option<String> {
-            (self.0 == AdapterKind::Openwrt).then(|| "SHA256:fake".into())
+            (self.0 == AdapterKind::Ssh).then(|| "SHA256:fake".into())
         }
         async fn poll(&mut self) -> Poll {
+            self.1.maybe_panic("poll");
+            let slow = *lock(&self.1.slow);
+            tokio::time::sleep(slow).await;
             *lock(&self.1.polled) += 1;
             lock(&self.1.polls)
                 .pop_front()
                 .unwrap_or(Ok(RouterReading::default()))
         }
+        async fn close(&mut self) {
+            *lock(&self.1.signed_out) += 1;
+        }
     }
 
     #[async_trait]
     impl Network for Fake {
-        async fn detect(&self, _: &GatewayInfo) -> Vec<DetectedAdapter> {
-            vec![DetectedAdapter {
-                kind: AdapterKind::Openwrt,
-                confidence: 0.9,
-                needs_credentials: true,
-                detail: None,
-            }]
+        async fn detect(&self, _: &GatewayInfo) -> Detection {
+            self.maybe_panic("detect");
+            Detection {
+                adapters: vec![DetectedAdapter {
+                    kind: AdapterKind::Ssh,
+                    confidence: 0.9,
+                    needs_credentials: true,
+                    detail: None,
+                }],
+                maker: Some("Example".into()),
+                admin_page: Some(AdminPage::Http),
+                snmp_public: true,
+            }
         }
         fn create(
             &self,
@@ -549,8 +632,12 @@ mod tests {
     }
 
     fn login() -> RouterCredentials {
+        login_as("root")
+    }
+
+    fn login_as(username: &str) -> RouterCredentials {
         RouterCredentials::SshPassword {
-            username: "root".into(),
+            username: username.into(),
             password: Secret("test-only".into()),
             port: 22,
         }
@@ -574,10 +661,12 @@ mod tests {
         let s = r.ctl.status();
         assert_eq!(s.adapter, AdapterKind::Passive);
         assert_eq!(s.hint, Some(RouterHint::AddLogin));
+        assert_eq!(s.maker.as_deref(), Some("Example"));
+        assert_eq!((s.admin_page, s.snmp_public), (Some(AdminPage::Http), true));
         assert!(!s.checking);
         r.ctl.set_credentials(login()).unwrap();
         r.w.step(Some(gw(1)), true).await;
-        assert_eq!(r.ctl.status().login, Some(AdapterKind::Openwrt));
+        assert_eq!(r.ctl.status().login, Some(AdapterKind::Ssh));
         // Same address and same looks, another router.
         r.w.step(Some(gw(2)), false).await;
         assert_eq!(r.ctl.status().login, None);
@@ -591,6 +680,87 @@ mod tests {
         r.w.step(Some(gw(1)), false).await;
         let last = lock(&r.fake.logins).last().unwrap().1.clone().unwrap();
         assert_eq!(last.host_key.as_deref(), Some("SHA256:fake"));
+    }
+
+    #[tokio::test]
+    async fn a_new_login_accepts_another_host_key() {
+        let mut r = rig();
+        let offered = |r: &Rig| {
+            let (_, login) = lock(&r.fake.logins).last().unwrap().clone();
+            login.unwrap().host_key
+        };
+        r.w.step(Some(gw(1)), false).await;
+        r.ctl.set_credentials(login()).unwrap();
+        r.w.step(Some(gw(1)), true).await;
+        assert_eq!(offered(&r), None);
+        r.w.step(Some(gw(1)), true).await;
+        assert_eq!(offered(&r).as_deref(), Some("SHA256:fake"));
+
+        r.ctl.set_credentials(login_as("admin")).unwrap();
+        // The old login's connection reads once more before it is closed.
+        r.w.step(Some(gw(1)), false).await;
+        r.w.step(Some(gw(1)), true).await;
+        assert_eq!(offered(&r), None);
+    }
+
+    #[tokio::test]
+    async fn choosing_another_adapter_looks_at_the_router_again() {
+        let r = rig();
+        let h = crate::handlers::Handlers::new(
+            r.engine.clone(),
+            broadcast::channel(4).0,
+            Arc::default(),
+            None,
+            Arc::default(),
+            Arc::default(),
+            r.ctl.clone(),
+            NetworkGate::new(Default::default()),
+        );
+        for (router_adapter, again) in [
+            (Some(AdapterKind::Snmp), true),
+            (Some(AdapterKind::Snmp), false),
+            (None, true),
+        ] {
+            let s = Settings {
+                router_adapter,
+                ..Settings::default()
+            };
+            h.handle(lanhawk_ipc::Command::SetSettings(s)).unwrap();
+            let woken = timeout(Duration::ZERO, r.ctl.wake.notified()).await;
+            assert_eq!(woken.is_ok(), again, "{router_adapter:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_a_working_adapter_the_router_is_checked_every_half_hour() {
+        const SECOND: Duration = Duration::from_secs(1);
+        let mut r = rig();
+        let checks = |r: &Rig| lock(&r.fake.logins).len();
+        r.w.step(Some(gw(1)), false).await;
+        tokio::time::advance(REDETECT_EVERY - SECOND).await;
+        r.w.step(Some(gw(1)), false).await;
+        assert_eq!(checks(&r), 1);
+        tokio::time::advance(SECOND).await;
+        r.w.step(Some(gw(1)), false).await;
+        assert_eq!(checks(&r), 2);
+
+        r.ctl.set_credentials(login()).unwrap();
+        r.w.step(Some(gw(1)), true).await;
+        tokio::time::advance(REDETECT_EVERY).await;
+        r.w.step(Some(gw(1)), false).await;
+        assert_eq!(checks(&r), 3, "it works, so it is left alone");
+    }
+
+    #[tokio::test]
+    async fn signs_out_before_connecting_again_but_not_on_another_network() {
+        let mut r = rig();
+        r.w.step(Some(gw(1)), false).await;
+        r.w.step(Some(gw(1)), true).await;
+        assert_eq!(*lock(&r.fake.signed_out), 1);
+        r.w.step(Some(gw(2)), false).await;
+        assert_eq!(*lock(&r.fake.signed_out), 1);
+        r.w.close().await;
+        assert_eq!(*lock(&r.fake.signed_out), 2);
     }
 
     #[tokio::test]
@@ -629,31 +799,121 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn traffic_becomes_device_ticks_and_names() {
+    async fn the_same_failure_is_told_once() {
         let mut r = rig();
-        let id = lock(&r.engine)
+        let failure = || Err(RouterError::Unreachable("x".into()));
+        lock(&r.fake.polls).extend([failure(), failure()]);
+        r.w.step(Some(gw(1)), false).await;
+        while r.events.try_recv().is_ok() {}
+        r.w.step(Some(gw(1)), false).await;
+        assert!(r.events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_panic_over_an_answer_does_not_end_the_watcher() {
+        let mut r = rig();
+        *lock(&r.fake.panic_in) = "poll";
+        r.w.step(Some(gw(1)), false).await;
+        let s = r.ctl.status();
+        assert!(s.error.is_some() && !s.checking);
+        r.w.step(Some(gw(1)), false).await;
+        assert_eq!(r.ctl.status().error, None);
+
+        *lock(&r.fake.panic_in) = "detect";
+        r.w.step(Some(gw(1)), true).await;
+        let s = r.ctl.status();
+        assert_eq!((s.checking, s.hint), (false, None));
+        r.w.step(Some(gw(1)), true).await;
+        assert_eq!(r.ctl.status().hint, Some(RouterHint::AddLogin));
+    }
+
+    #[tokio::test]
+    async fn status_shows_what_the_router_says() {
+        let mut r = rig();
+        let forward = PortForward {
+            protocol: PortProtocol::Tcp,
+            external: (80, 80),
+            internal_port: 8080,
+            internal_ip: None,
+            description: "web".into(),
+            enabled: true,
+        };
+        lock(&r.fake.polls).push_back(Ok(RouterReading {
+            model: Some("AX1".into()),
+            firmware: Some("1.2".into()),
+            uptime_secs: Some(60),
+            external_ip: Some("203.0.113.7".parse().unwrap()),
+            port_forwards: Some(vec![forward.clone()]),
+            ..RouterReading::default()
+        }));
+        r.w.step(Some(gw(1)), false).await;
+        let s = r.ctl.status();
+        assert_eq!(s.model.as_deref(), Some("AX1"));
+        assert_eq!(s.firmware.as_deref(), Some("1.2"));
+        assert_eq!(s.uptime_secs, Some(60));
+        assert_eq!(s.external_ip, Some("203.0.113.7".parse().unwrap()));
+        assert_eq!(s.port_forwards, Some(vec![forward]));
+    }
+
+    #[tokio::test]
+    async fn internet_counters_become_ticks_without_a_device_list() {
+        let mut r = rig();
+        let reading = |rx| RouterReading {
+            wan: Some(WanCounters {
+                rx,
+                ..WanCounters::default()
+            }),
+            ..RouterReading::default()
+        };
+        lock(&r.fake.polls).extend([Ok(reading(1_000)), Ok(reading(1_700))]);
+        r.w.step(Some(gw(1)), false).await;
+        r.w.step(Some(gw(1)), false).await;
+        let mut moved = 0;
+        while let Ok(e) = r.events.try_recv() {
+            if let Event::InternetTick(t) = e {
+                assert_eq!(t.source, DataSource::Router);
+                moved += t.bytes_in;
+            }
+        }
+        assert_eq!(moved, 700);
+    }
+
+    fn seen(r: &Rig, mac: Mac) -> DeviceId {
+        let obs = Observation {
+            mac,
+            ip: "192.168.1.9".parse().unwrap(),
+            hostname: None,
+            vendor: None,
+            type_hint: TypeGuess::UNKNOWN,
+            source: ObservationSource::Arp,
+        };
+        lock(&r.engine)
             .registry_mut()
-            .observe(
-                &Observation {
-                    mac: PHONE,
-                    ip: "192.168.1.9".parse().unwrap(),
-                    hostname: None,
-                    vendor: None,
-                    type_hint: None,
-                    source: ObservationSource::Arp,
-                },
-                DeviceType::Unknown,
-                Timestamp::now(),
-            )
+            .observe(&obs, TypeGuess::UNKNOWN, Timestamp::now())
             .unwrap()
             .device
-            .id;
+            .id
+    }
+
+    #[tokio::test]
+    async fn traffic_becomes_device_ticks_and_names() {
+        let mut r = rig();
+        let id = seen(&r, PHONE);
         let reading = |rx| RouterReading {
-            clients: Some(vec![RouterClient {
-                mac: PHONE,
-                ip: None,
-                name: Some("pixel".into()),
-            }]),
+            clients: Some(vec![
+                RouterClient {
+                    mac: PHONE,
+                    ip: None,
+                    name: Some("pixel".into()),
+                    online: true,
+                },
+                RouterClient {
+                    mac: Mac([2, 0, 0, 0, 0, 8]),
+                    ip: None,
+                    name: None,
+                    online: false,
+                },
+            ]),
             traffic: Some(vec![TrafficCounter {
                 mac: PHONE,
                 rx,
@@ -680,7 +940,7 @@ mod tests {
         assert!(named);
         let s = r.ctl.status();
         assert!(s.capabilities.client_traffic && s.capabilities.list_clients);
-        assert_eq!(s.clients, Some(1));
+        assert_eq!(s.clients, Some(1), "only the one that is online");
     }
 
     #[tokio::test]
@@ -700,14 +960,131 @@ mod tests {
         assert_ne!(r.ctl.public_key().unwrap(), public);
     }
 
+    /// This PC on the network of `gateway`; `None` while that is not certain.
+    fn look(gate: &NetworkGate, gateway: Option<GatewayInfo>) {
+        use lanhawk_scan::{network::Neighbor, subnet};
+        let adapter = subnet::IfInfo {
+            index: 1,
+            if_type: 6,
+            up: true,
+            mac: None,
+            ipv4: vec![subnet::Ipv4Net {
+                addr: Ipv4Addr::new(192, 168, 1, 9),
+                prefix: 24,
+            }],
+            gateway: Some(gw(1).ip),
+            dns: vec![],
+            name: "Ethernet".into(),
+        };
+        let row = gateway.map(|g| Neighbor {
+            if_index: 1,
+            ip: g.ip.into(),
+            mac: g.mac,
+            reachable: true,
+            confirmed: Duration::ZERO,
+            fixed: false,
+        });
+        gate.look(vec![adapter], row.as_slice());
+    }
+
+    /// Like the scanner, which looks again and again: after a pause the first
+    /// look alone is not certain.
+    async fn look_twice(gate: &NetworkGate, gateway: GatewayInfo) {
+        look(gate, Some(gateway));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        look(gate, Some(gateway));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_router_of_an_allowed_network_is_asked() {
+        // Between two polls, so that what follows is not mixed with one.
+        const HOUR: Duration = Duration::from_secs(3570);
+        const SECOND: Duration = Duration::from_secs(1);
+        let r = rig();
+        let gate = NetworkGate::new(Default::default());
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(run(r.w, gate.clone(), stopped));
+        let fake = r.fake.clone();
+        let asked = || (lock(&fake.logins).len(), *lock(&fake.polled));
+        let signed_out = || *lock(&fake.signed_out);
+
+        look(&gate, Some(gw(1)));
+        r.ctl.detect();
+        tokio::time::sleep(HOUR).await;
+        assert_eq!(asked(), (0, 0));
+        assert_eq!(r.ctl.status(), RouterStatus::default());
+
+        gate.set_answer(gw(1), true);
+        tokio::time::sleep(SECOND).await;
+        assert_eq!(asked(), (1, 1));
+        assert!(r.ctl.status().gateway.is_some());
+
+        // Not certain for a while, then the same router: no new check, which
+        // would only be due after REDETECT_EVERY.
+        look(&gate, None);
+        tokio::time::sleep(Duration::from_secs(570)).await;
+        assert_eq!(asked(), (1, 1));
+        look_twice(&gate, gw(1)).await;
+        tokio::time::sleep(POLL_EVERY).await;
+        assert_eq!(asked().0, 1);
+        assert!(asked().1 > 1);
+
+        gate.set_answer(gw(1), false);
+        tokio::time::sleep(SECOND).await;
+        assert_eq!(signed_out(), 1);
+        assert_eq!(r.ctl.status(), RouterStatus::default());
+        let before = asked();
+        tokio::time::sleep(HOUR).await;
+        assert_eq!(asked(), before);
+
+        // Another router at that address is not signed out of.
+        gate.set_answer(gw(1), true);
+        tokio::time::sleep(SECOND).await;
+        look_twice(&gate, gw(2)).await;
+        assert!(gate.is_here(gw(2)));
+        tokio::time::sleep(HOUR).await;
+        assert_eq!(asked(), (before.0 + 1, before.1 + 1));
+        assert_eq!(signed_out(), 1);
+        stop.send(true).unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_no_ends_a_poll_that_is_going_on() {
+        let r = rig();
+        *lock(&r.fake.slow) = Duration::from_secs(15);
+        let gate = NetworkGate::new([(gw(1), true)].into());
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        look(&gate, Some(gw(1)));
+        let task = tokio::spawn(run(r.w, gate.clone(), stopped));
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(*lock(&r.fake.polled), 0);
+        gate.set_answer(gw(1), false);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(*lock(&r.fake.polled), 0);
+        assert_eq!(*lock(&r.fake.signed_out), 1);
+        assert_eq!(r.ctl.status(), RouterStatus::default());
+        stop.send(true).unwrap();
+        task.await.unwrap();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn wan_rate_from_two_readings() {
         let mut r = rig();
-        let c = |rx, tx| Some(WanCounters { rx, tx });
+        let c = |rx, tx| {
+            Some(WanCounters {
+                rx,
+                tx,
+                uptime_secs: None,
+            })
+        };
         assert_eq!(r.w.wan_rate(c(1_000, 0)), None);
         tokio::time::advance(Duration::from_secs(10)).await;
         let rate = r.w.wan_rate(c(2_000, 500)).unwrap();
         assert_eq!((rate.down_bps, rate.up_bps), (800.0, 400.0));
+        // Too short to tell a rate.
+        tokio::time::advance(Duration::from_millis(500)).await;
+        assert_eq!(r.w.wan_rate(c(3_000, 600)), None);
         tokio::time::advance(Duration::from_secs(10)).await;
         assert_eq!(r.w.wan_rate(c(5, 600)), None);
     }

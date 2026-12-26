@@ -2469,6 +2469,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "webview2-com",
  "windows 0.62.2",
 ]
 
@@ -2545,17 +2546,22 @@ dependencies = [
  "aes",
  "async-trait",
  "hmac",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "lanhawk-core",
  "lanhawk-scan",
+ "native-tls",
  "proptest",
  "quick-xml",
- "reqwest",
  "russh",
  "serde_json",
  "sha1",
  "sha2 0.11.1",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-native-tls",
+ "url",
 ]
 
 [[package]]
@@ -2565,6 +2571,7 @@ dependencies = [
  "lanhawk-core",
  "mdns-sd",
  "proptest",
+ "socket2",
  "tokio",
  "tracing",
  "windows 0.62.2",

@@ -3,6 +3,7 @@ import { api, errorText } from "../api";
 import { useHelperState } from "../store";
 import type { UpdateState } from "../types";
 import { useUpdate } from "../update";
+import { Button } from "./Button";
 import { SettingRow, SettingSwitch } from "./SettingRow";
 
 function text(s: UpdateState): string {
@@ -51,25 +52,19 @@ export function UpdateRow() {
         error={error}
       >
         {state.type === "available" ? (
-          <button
-            type="button"
+          <Button
+            look="primary"
             // Only the service can install.
             disabled={helper.type !== "connected"}
             onClick={() => void run(api.installUpdate())}
-            className="rounded-lg bg-accent/10 px-3 py-1.5 text-sm font-medium text-accent hover:bg-accent/15 disabled:opacity-60"
           >
             Update now
-          </button>
+          </Button>
         ) : (
           state.type !== "off" && (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void run(api.checkUpdate())}
-              className="rounded-lg border border-line px-3 py-1.5 text-sm hover:bg-surface-2 disabled:opacity-60"
-            >
+            <Button disabled={busy} onClick={() => void run(api.checkUpdate())}>
               Check now
-            </button>
+            </Button>
           )
         )}
       </SettingRow>

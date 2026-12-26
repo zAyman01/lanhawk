@@ -6,6 +6,8 @@
   --surface: #121826;
   --surface-2: #1a2233;
   --border: #263049;
+  /* Edges of what can be used: 3:1 on every surface. */
+  --edge: #62708c;
   --text: #e6ebf5;
   --text-muted: #8c97ad;
   --accent-sky: #38bdf8;
@@ -17,8 +19,21 @@
   --good: #34d399;
   --warn: #fbbf24;
   --bad: #f87171;
+  /* Chart series, always in this order. Apart from the accent, which is the
+     user's choice, and from good, warn and bad, which mean a state. Told apart
+     with colour-blind sight too; light 2 to 5 are pale on white, so every
+     chart also names its series in text. */
+  --chart-1: #338ced;
+  --chart-2: #e76624;
+  --chart-3: #00a888;
+  --chart-4: #d28e05;
+  --chart-5: #e24d8b;
+  --chart-6: #0aac23;
+  --chart-7: #9887ef;
+  --chart-8: #eb6263;
   --radius: 14px;
   color-scheme: dark;
+  scrollbar-color: color-mix(in srgb, var(--text-muted) 60%, transparent) transparent;
 }
 
 :root[data-theme="light"] {
@@ -26,6 +41,7 @@
   --surface: #ffffff;
   --surface-2: #eef1f7;
   --border: #d8deea;
+  --edge: #7b869c;
   --text: #121826;
   --text-muted: #5b667c;
   --accent-sky: #0369a1;
@@ -36,6 +52,14 @@
   --good: #065f46;
   --warn: #a14a07;
   --bad: #c81e1e;
+  --chart-1: #257de0;
+  --chart-2: #f47230;
+  --chart-3: #00b894;
+  --chart-4: #f2a600;
+  --chart-5: #ee7fac;
+  --chart-6: #008a17;
+  --chart-7: #6a4ce2;
+  --chart-8: #ec4647;
   color-scheme: light;
 }
 
@@ -57,12 +81,15 @@
   --color-surface: var(--surface);
   --color-surface-2: var(--surface-2);
   --color-line: var(--border);
+  --color-edge: var(--edge);
   --color-fg: var(--text);
   --color-muted: var(--text-muted);
   --color-accent: var(--accent);
   --color-good: var(--good);
   --color-warn: var(--warn);
   --color-bad: var(--bad);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
   --radius-card: var(--radius);
   --font-sans: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
 }
@@ -86,6 +113,72 @@ body {
 :focus-visible:not([tabindex="-1"]) {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
+}
+
+/* A Windows contrast theme replaces every background. Solid colors that mean
+   something stay: what is on, how full a bar is, which line is whose. */
+@media (forced-colors: active) {
+  .bg-accent,
+  .bg-good,
+  .bg-warn,
+  .bg-bad,
+  .bg-muted,
+  #root .u-marker {
+    forced-color-adjust: none;
+  }
+  /* What is chosen looks as it does in Windows itself. */
+  [role="radio"][aria-checked="true"],
+  [aria-current="page"],
+  [aria-pressed="true"] {
+    forced-color-adjust: none;
+    background: Highlight;
+    color: HighlightText;
+  }
+  :is([role="radio"][aria-checked="true"], [aria-current="page"], [aria-pressed="true"]) * {
+    background: inherit;
+    color: inherit;
+  }
+  [role="meter"] {
+    outline: 1px solid CanvasText;
+  }
+}
+
+/* Chart legends: the names always, the values while the pointer is on the chart. */
+#root .u-legend {
+  margin: 0.5rem 0 0;
+  font: 12px var(--font-sans);
+}
+#root .u-legend tbody {
+  display: flex;
+  flex-wrap: wrap;
+}
+/* The time comes after the values. */
+#root .u-legend tr:first-child {
+  order: 1;
+}
+#root .u-legend tr:first-child .u-marker,
+#root .u-legend tr:first-child:has(.u-value:empty) {
+  display: none;
+}
+#root .u-legend th {
+  font-weight: 400;
+  color: var(--text-muted);
+}
+#root .u-legend th::after {
+  content: none;
+}
+#root .u-legend .u-marker {
+  width: 0.625rem;
+  height: 0.625rem;
+  border-radius: 3px;
+}
+#root .u-legend .u-value {
+  min-width: 4.75rem;
+  font-variant-numeric: tabular-nums;
+}
+#root .u-cursor-x,
+#root .u-cursor-y {
+  border-color: var(--text-muted);
 }
 
 /* Low effects: no motion, blur or shadows. Framer Motion is told separately. */

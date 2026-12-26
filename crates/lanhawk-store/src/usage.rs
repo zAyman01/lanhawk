@@ -18,7 +18,7 @@ pub(crate) fn from_sql(n: i64) -> u64 {
     n.max(0) as u64
 }
 
-/// Whose usage: the two table pairs share one shape.
+/// Whose usage: the table pairs share one shape.
 pub(crate) struct Subject {
     hourly: &'static str,
     daily: &'static str,
@@ -42,6 +42,15 @@ pub(crate) const DEVICES: Subject = Subject {
     col: "device",
     owner: "devices",
     name: "coalesce(o.label, o.hostname, o.mac)",
+};
+
+/// Internet totals, by who counted them (see `internet.rs`).
+pub(crate) const INTERNET: Subject = Subject {
+    hourly: "internet_hourly",
+    daily: "internet_daily",
+    col: "meter",
+    owner: "meters",
+    name: "o.name",
 };
 
 impl Subject {
@@ -293,7 +302,7 @@ impl Store {
     }
 
     /// `None` when the owner does not exist.
-    fn points(
+    pub(crate) fn points(
         &self,
         who: &Subject,
         id: i64,

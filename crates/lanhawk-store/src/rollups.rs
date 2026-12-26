@@ -59,6 +59,7 @@ impl Store {
                 "DELETE FROM usage_device_hourly WHERE hour < ?1",
                 hourly_cut,
             ),
+            ("DELETE FROM internet_hourly WHERE hour < ?1", hourly_cut),
         ] {
             tx.execute(sql, [cut])?;
         }

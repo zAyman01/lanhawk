@@ -1,6 +1,20 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <rect width="512" height="512" rx="112" fill="#0b0f17"/>
-  <circle cx="256" cy="256" r="150" fill="none" stroke="#38bdf8" stroke-width="28" opacity="0.35"/>
-  <circle cx="256" cy="256" r="88" fill="none" stroke="#38bdf8" stroke-width="28" opacity="0.7"/>
-  <circle cx="256" cy="256" r="34" fill="#38bdf8"/>
+  <title>Lanhawk</title>
+  <defs>
+    <linearGradient id="plate" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#235480"/>
+      <stop offset="1" stop-color="#0a1c33"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="116" fill="url(#plate)"/>
+  <!-- Signal arcs around the eye: the hawk's cheek feathers. -->
+  <g fill="none" stroke-linecap="round">
+    <path d="M44 236A188 188 0 0 0 292 432" stroke="#2f7fbd" stroke-width="22"/>
+    <path d="M88 243A141 141 0 0 0 298 381" stroke="#4aa8e8" stroke-width="24"/>
+    <path d="M133 252A93 93 0 0 0 294 320" stroke="#a5d8fa" stroke-width="26"/>
+  </g>
+  <circle cx="222" cy="254" r="52" fill="#ffb224"/>
+  <circle cx="230" cy="256" r="21" fill="#0a1c33"/>
+  <!-- Brow and beak in one stroke. -->
+  <path d="M36 142C128 70 340 72 440 206C494 280 486 368 420 438C426 378 402 338 340 322C372 302 378 276 354 254C298 204 166 202 36 142Z" fill="#f4faff" stroke="#12304f" stroke-width="22" stroke-linejoin="round" paint-order="stroke"/>
 </svg>

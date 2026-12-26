@@ -1,8 +1,6 @@
 use crate::{Store, StoreError};
 use lanhawk_core::registry::DeviceRegistry;
-use lanhawk_core::{
-    Alert, AlertKind, DeviceId, DeviceType, Observation, ObserveOutcome, Timestamp,
-};
+use lanhawk_core::{Alert, AlertKind, DeviceId, Observation, ObserveOutcome, Timestamp, TypeGuess};
 
 impl DeviceRegistry for Store {
     type Error = StoreError;
@@ -10,10 +8,10 @@ impl DeviceRegistry for Store {
     fn observe(
         &mut self,
         obs: &Observation,
-        device_type: DeviceType,
+        guess: TypeGuess,
         now: Timestamp,
     ) -> Result<ObserveOutcome, StoreError> {
-        Store::observe(self, obs, device_type, now)
+        Store::observe(self, obs, guess, now)
     }
 
     fn mark_offline(&mut self, id: DeviceId, at: Timestamp) -> Result<(), StoreError> {

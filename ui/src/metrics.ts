@@ -16,6 +16,17 @@ export type Series = ReadonlyMap<string, readonly Sample[]>;
 
 export const seriesKey = (kind: SampleKind, target: string) => `${kind}:${target}`;
 
+/** Ping targets in display order: the fixed ones, then the others in `seen`. */
+export function pingTargets(seen: Iterable<string>): string[] {
+  const fixed: readonly string[] = PING_TARGETS;
+  return [...fixed, ...[...new Set(seen)].filter((t) => !fixed.includes(t)).sort()];
+}
+
+/** The same, for the live samples. */
+export function pingTargetsOf(s: Series): string[] {
+  return pingTargets([...s.keys()].flatMap((k) => (k.startsWith("ping:") ? [k.slice("ping:".length)] : [])));
+}
+
 export function targetLabel(target: string): string {
   if (target === "gateway") return "Gateway";
   if (target === "system") return "System";

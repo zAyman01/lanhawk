@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { bestInternet, health, internetState, sparkline } from "../src/health.ts";
+import { bestInternet, health, internetState, lossText, sparkline } from "../src/health.ts";
 import type { Sample } from "../src/types.ts";
 
 const NOW = 1_800_000_000_000;
@@ -53,13 +53,41 @@ test("a clean connection scores 100 and loss lowers it", () => {
   assert.equal(lossy?.tone, "bad");
 });
 
+test("a connection where everything is bad scores 0, not less", () => {
+  const s = series(
+    ping("1.1.1.1", 30_000, null),
+    ping("1.1.1.1", 20_000, null),
+    ping("1.1.1.1", 1000, 900, { loss: 0.5, jitter_ms: 300 }),
+    { ...ping("system", 1000, null), kind: "dns" },
+  );
+  assert.equal(health(s, NOW)?.score, 0);
+  assert.equal(health(s, NOW)?.label, "Poor");
+});
+
 test("one lost ping in a minute does not lower the score", () => {
   const s = series(ping("1.1.1.1", 20_000, null), ping("1.1.1.1", 1000, 10, { loss: 1 / 6 }));
   assert.equal(health(s, NOW)?.score, 100);
+});
+
+test("the loss shown agrees with the score", () => {
+  const text = (s: ReturnType<typeof series>) => lossText(s, bestInternet(s, NOW), NOW);
+  assert.equal(text(series()), "—");
+  assert.equal(text(series(ping("1.1.1.1", 1000, 10))), "0%");
+  // One of six is no 17% problem.
+  assert.equal(text(series(ping("1.1.1.1", 20_000, null), ping("1.1.1.1", 1000, 10, { loss: 1 / 6 }))), "1 ping");
+  assert.equal(
+    text(series(ping("1.1.1.1", 30_000, null), ping("1.1.1.1", 20_000, null), ping("1.1.1.1", 1000, 10, { loss: 0.1 }))),
+    "10%",
+  );
 });
 
 test("sparkline breaks where a probe was lost", () => {
   const p = sparkline([ping("a", 30, 10), ping("a", 20, 12), ping("a", 10, null), ping("a", 0, 11)], 100, 20);
   assert.equal(p.match(/M/g)?.length, 2);
   assert.equal(sparkline([ping("a", 0, 10)], 100, 20), "");
+});
+
+test("sparkline breaks where nothing was measured", () => {
+  const p = sparkline([ping("a", 90_000, 10), ping("a", 80_000, 12), ping("a", 20_000, 11), ping("a", 0, 11)], 100, 20);
+  assert.equal(p.match(/M/g)?.length, 2);
 });

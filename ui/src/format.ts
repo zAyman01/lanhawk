@@ -1,3 +1,5 @@
+import type { DeviceType } from "./types";
+
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
@@ -10,11 +12,39 @@ export function ago(ts: number, now = Date.now()): string {
   return `${Math.floor(d / DAY)} d ago`;
 }
 
-/** "14 h 20 m", "35 m", "0 m". */
+/** "5 d 20 h", "14 h 20 min", "35 min", "45 s": the largest unit and the next. */
 export function span(ms: number): string {
-  const h = Math.floor(ms / HOUR);
-  const m = Math.floor((ms % HOUR) / MINUTE);
-  return h > 0 ? `${h} h ${m} m` : `${m} m`;
+  const two = (big: number, bigUnit: string, small: number, smallUnit: string) =>
+    small > 0 ? `${big} ${bigUnit} ${small} ${smallUnit}` : `${big} ${bigUnit}`;
+  if (ms >= DAY) return two(Math.floor(ms / DAY), "d", Math.floor((ms % DAY) / HOUR), "h");
+  if (ms >= HOUR) return two(Math.floor(ms / HOUR), "h", Math.floor((ms % HOUR) / MINUTE), "min");
+  if (ms >= MINUTE) return `${Math.floor(ms / MINUTE)} min`;
+  return `${Math.floor(ms / 1_000)} s`;
+}
+
+/** "Today", "Yesterday", "Friday, 8 May", with the year when it is another one. */
+export function dayLabel(ts: number, now = Date.now()): string {
+  const day = new Date(ts);
+  const today = new Date(now);
+  if (day.toDateString() === today.toDateString()) return "Today";
+  today.setDate(today.getDate() - 1);
+  if (day.toDateString() === today.toDateString()) return "Yesterday";
+  return day.toLocaleDateString(undefined, {
+    weekday: "long",
+    day: "numeric",
+    month: "long",
+    year: day.getFullYear() === new Date(now).getFullYear() ? undefined : "numeric",
+  });
+}
+
+/** "14:05" or "2:05 PM", as Windows is set. */
+export function clock(ts: number): string {
+  return new Date(ts).toLocaleTimeString(undefined, { timeStyle: "short" });
+}
+
+/** "8 May" or "May 8". */
+export function shortDate(ts: number): string {
+  return new Date(ts).toLocaleDateString(undefined, { day: "numeric", month: "short" });
 }
 
 /** Sort key for dotted IPv4; other addresses sort after, as text. */
@@ -25,7 +55,7 @@ export function ipKey(ip: string | null): string {
   return parts.map((p) => p.padStart(3, "0")).join(".");
 }
 
-export const typeLabel: Record<string, string> = {
+export const typeLabel: Record<DeviceType, string> = {
   router: "Router",
   pc: "Computer",
   phone: "Phone",
@@ -35,6 +65,9 @@ export const typeLabel: Record<string, string> = {
   speaker: "Speaker",
   camera: "Camera",
   console: "Console",
+  watch: "Watch",
+  server: "Server or NAS",
+  network: "Switch or access point",
   iot: "Smart device",
   unknown: "Unknown",
 };
@@ -68,6 +101,11 @@ export function bytes(n: number): string {
     i++;
   }
   return i === 0 ? `${Math.round(n)} B` : `${n.toFixed(1)} ${units[i]}`;
+}
+
+/** A formatted number for an axis: "250.0 MB" becomes "250 MB", "5.0%" becomes "5%". */
+export function axisText(text: string): string {
+  return text.replace(/\.0(?!\d)/, "");
 }
 
 export { DAY, HOUR, MINUTE };

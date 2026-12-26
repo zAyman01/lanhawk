@@ -46,13 +46,17 @@ function nextBucket(bucket: RollupBucket, t: number): number {
   return d.getTime();
 }
 
+/** Every hour or day from `from` to `to`, and those in `known` that this misses
+ * (an hour can be shifted when the clocks change). */
+function allBuckets(bucket: RollupBucket, from: number, to: number, known: readonly number[]): number[] {
+  const starts = new Set(known);
+  for (let t = bucketStart(bucket, from); t <= to; t = nextBucket(bucket, t)) starts.add(t);
+  return [...starts].sort((a, b) => a - b);
+}
+
 /** Every bucket from `from` to `to`, zero where the store had no data. */
 export function fillBuckets(s: UsageSeries, from: number, to: number): UsageSeries {
-  const starts: number[] = [];
-  for (let t = bucketStart(s.bucket, from); t <= to; t = nextBucket(s.bucket, t)) starts.push(t);
-  // Keep any stored bucket the walk missed (e.g. a DST-shifted hour).
-  for (const t of s.starts) if (!starts.includes(t)) starts.push(t);
-  starts.sort((a, b) => a - b);
+  const starts = allBuckets(s.bucket, from, to, s.starts);
   const at = new Map(starts.map((t, i) => [t, i]));
   return {
     bucket: s.bucket,
@@ -167,12 +171,15 @@ export function addPoint(
   return next;
 }
 
-/** Every bucket of the range up to now, so idle ones read as zero. */
-export function fillPoints(points: readonly UsagePoint[], range: UsageRange, now = Date.now()): UsagePoint[] {
+/** Every bucket from `from` to `to`, zero where nothing was counted. */
+export function fillPoints(
+  points: readonly UsagePoint[],
+  bucket: RollupBucket,
+  from: number,
+  to: number,
+): UsagePoint[] {
   const have = new Map(points.map((p) => [p.start, p]));
-  const bucket = rangeBucket(range);
-  for (let t = rangeStart(range, now); t <= now; t = nextBucket(bucket, t)) {
-    if (!have.has(t)) have.set(t, { start: t, bytes_in: 0, bytes_out: 0 });
-  }
-  return [...have.values()].sort((a, b) => a.start - b.start);
+  return allBuckets(bucket, from, to, [...have.keys()]).map(
+    (start) => have.get(start) ?? { start, bytes_in: 0, bytes_out: 0 },
+  );
 }

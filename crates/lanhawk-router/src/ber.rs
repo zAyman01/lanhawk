@@ -1,5 +1,5 @@
-//! The BER subset SNMP uses (RFC 1157, 1905). Decoding reads router input: no
-//! panics, no recursion.
+//! The BER subset that SNMP (RFC 1157, 1905) and certificates use. Decoding
+//! reads router input: no panics, no recursion.
 
 pub const INTEGER: u8 = 0x02;
 pub const OCTETS: u8 = 0x04;

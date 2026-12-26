@@ -1,10 +1,14 @@
-//! Toasts for new and untrusted devices, plus replay of alerts the helper
-//! raised while the app was closed.
+//! Toasts for new devices, outages and the data plan, plus replay of alerts
+//! the helper raised while the app was closed.
 
 use crate::backend::AppBackend;
-use lanhawk_core::{Alert, AlertKind, Device, DeviceId, Event, Settings};
+use crate::tray;
+use lanhawk_core::{
+    Alert, AlertKind, Device, DeviceId, Event, GatewayInfo, Network, Outage, OutageScope, Settings,
+    Timestamp,
+};
 use lanhawk_ipc::{Command, Reply};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use tauri::AppHandle;
 use tauri_plugin_notification::NotificationExt;
@@ -12,23 +16,60 @@ use tauri_plugin_notification::NotificationExt;
 /// Replayed alerts beyond this many collapse into one summary toast.
 const REPLAY_MAX: usize = 3;
 
-/// Title and body of the toast for one alert.
-pub fn alert_text(alert: &Alert, device: &Device) -> (String, String) {
-    let title = match alert.kind {
-        AlertKind::NewDevice => "New device on your network",
-        AlertKind::UntrustedOnline => "Untrusted device online",
+/// Title and body of the toast for one alert. `None` when it is about a
+/// device that is gone.
+pub fn alert_text(alert: &Alert, device: Option<&Device>) -> Option<(String, String)> {
+    let (title, body) = match alert.kind {
+        AlertKind::NewDevice => ("New device on your network", describe(device?)),
+        AlertKind::UntrustedOnline => ("Untrusted device online", describe(device?)),
+        AlertKind::InternetDown => (
+            "No internet connection",
+            "Lanhawk tells you when it is back.".to_owned(),
+        ),
+        AlertKind::InternetBack => (
+            "The internet is back",
+            format!("It was down for {}.", length(alert.value.unwrap_or(0))),
+        ),
+        AlertKind::DataLimit => match alert.value {
+            Some(percent) if percent < 100 => {
+                return Some((
+                    format!("{percent}% of your data plan is used"),
+                    "Open Lanhawk to see what used it.".to_owned(),
+                ));
+            }
+            _ => (
+                "Your data plan is used up",
+                "You reached the limit you set in Lanhawk.".to_owned(),
+            ),
+        },
     };
+    Some((title.to_owned(), body))
+}
+
+/// A device by its best name, with its address.
+fn describe(device: &Device) -> String {
     let name = device
         .label
         .clone()
         .or_else(|| device.hostname.clone())
         .or_else(|| device.vendor.clone())
         .unwrap_or_else(|| device.mac.to_string());
-    let body = match device.ip {
+    match device.ip {
         Some(ip) => format!("{name} ({ip})"),
         None => name,
-    };
-    (title.to_owned(), body)
+    }
+}
+
+/// A length of time in words, to the minute.
+fn length(ms: i64) -> String {
+    let count = |n: i64, unit: &str| format!("{n} {unit}{}", if n == 1 { "" } else { "s" });
+    let minutes = (ms + 30_000) / 60_000;
+    match (minutes / 60, minutes % 60) {
+        (0, 0) => "less than a minute".to_owned(),
+        (0, m) => count(m, "minute"),
+        (h, 0) => count(h, "hour"),
+        (h, m) => format!("{} {}", count(h, "hour"), count(m, "minute")),
+    }
 }
 
 /// Live alerts toast at most this many per window; the rest are summed
@@ -73,46 +114,107 @@ fn toast(app: &AppHandle, title: &str, body: &str) {
     }
 }
 
-pub fn notify(app: &AppHandle, alert: &Alert, device: &Device) {
-    let (title, body) = alert_text(alert, device);
-    toast(app, &title, &body);
+/// What the event stream has told so far: it names the device of a live alert
+/// and says how things stand for the tray. The engine always emits the device
+/// event before its alert.
+#[derive(Debug, Default)]
+pub struct Known {
+    facts: Mutex<Facts>,
+    /// The networks a toast has asked about since the app started.
+    asked: Mutex<HashSet<GatewayInfo>>,
 }
 
-/// Devices seen in the event stream, so a live alert can name its device.
-/// The engine always emits the device event before its alert.
 #[derive(Debug, Default)]
-pub struct DeviceCache(Mutex<HashMap<DeviceId, Device>>);
+struct Facts {
+    devices: HashMap<DeviceId, Device>,
+    outage: Option<OutageScope>,
+    networks: Vec<Network>,
+}
 
-impl DeviceCache {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<DeviceId, Device>> {
-        self.0.lock().unwrap_or_else(|p| p.into_inner())
+/// How things stand, for the tray icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Standing {
+    pub online: usize,
+    pub outage: Option<OutageScope>,
+    /// This PC is on a network that the user has not allowed to scan.
+    pub not_scanned: bool,
+}
+
+impl Known {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Facts> {
+        self.facts.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    pub fn replace(&self, devices: Vec<Device>) {
-        *self.lock() = devices.into_iter().map(|d| (d.id, d)).collect();
+    /// Starts over from what a query returned.
+    pub fn replace(&self, devices: Vec<Device>, outages: &[Outage], networks: Vec<Network>) {
+        *self.lock() = Facts {
+            devices: devices.into_iter().map(|d| (d.id, d)).collect(),
+            outage: outages.iter().find(|o| o.end.is_none()).map(|o| o.scope),
+            networks,
+        };
     }
 
-    /// Records device events; returns the alert to toast, with its device.
+    pub fn standing(&self) -> Standing {
+        let facts = self.lock();
+        let networks = &facts.networks;
+        Standing {
+            online: facts.devices.values().filter(|d| d.online).count(),
+            outage: facts.outage,
+            not_scanned: !networks.is_empty() && networks.iter().all(|n| n.scan != Some(true)),
+        }
+    }
+
+    /// True once for each network that waits for the user's answer.
+    fn must_ask(&self) -> bool {
+        let facts = self.lock();
+        let mut asked = self.asked.lock().unwrap_or_else(|p| p.into_inner());
+        let open = facts.networks.iter().filter(|n| n.scan.is_none());
+        // Counted, so that every one of them is remembered.
+        open.filter(|n| asked.insert(n.gateway)).count() > 0
+    }
+
+    /// Records an event; returns the alert to toast, with its device.
     pub fn observe(&self, e: &Event) -> Option<(Alert, Option<Device>)> {
-        let mut map = self.lock();
+        let mut facts = self.lock();
         match e {
             Event::DeviceSeen(d) | Event::NewDevice(d) | Event::DeviceUpdated(d) => {
-                map.insert(d.id, d.clone());
-                None
+                facts.devices.insert(d.id, d.clone());
             }
-            Event::DevicesMerged { from, .. } => {
-                map.remove(from);
-                None
+            Event::DeviceLost { id, .. } => {
+                if let Some(d) = facts.devices.get_mut(id) {
+                    d.online = false;
+                }
             }
-            Event::Alert(a) => Some((a.clone(), map.get(&a.device).cloned())),
-            Event::DeviceLost { .. }
-            | Event::Sample(_)
+            Event::DevicesMerged { from: id, .. } | Event::DeviceForgotten { id } => {
+                facts.devices.remove(id);
+            }
+            Event::Outage(o) => facts.outage = o.end.is_none().then_some(o.scope),
+            Event::Networks(n) => facts.networks.clone_from(n),
+            Event::Alert(a) => {
+                let device = a.device.and_then(|id| facts.devices.get(&id).cloned());
+                return Some((a.clone(), device));
+            }
+            Event::Sample(_)
             | Event::SpeedTestProgress(_)
             | Event::SpeedTestDone(_)
             | Event::UsageTick(_)
             | Event::DeviceUsageTick(_)
-            | Event::RouterStatus(_) => None,
+            | Event::InternetTick(_)
+            | Event::DataPlan(_)
+            | Event::RouterStatus(_) => {}
         }
+        None
+    }
+}
+
+/// Lanhawk waits for the user, who does not see the question in the window.
+pub fn ask_about_network(known: &Known, app: &AppHandle) {
+    if !tray::window_shown(app) && known.must_ask() {
+        toast(
+            app,
+            "Is this your network?",
+            "Lanhawk has not scanned it. Open Lanhawk to answer.",
+        );
     }
 }
 
@@ -121,6 +223,17 @@ fn wanted(s: &Settings, kind: AlertKind) -> bool {
     match kind {
         AlertKind::NewDevice => s.notify_new_device,
         AlertKind::UntrustedOnline => s.notify_untrusted,
+        AlertKind::InternetDown | AlertKind::InternetBack => s.notify_internet,
+        AlertKind::DataLimit => s.notify_data_limit,
+    }
+}
+
+/// Whether an alert is still news when the app starts later. An outage that
+/// came and went is not: the Activity page lists it.
+fn lasting(kind: AlertKind) -> bool {
+    match kind {
+        AlertKind::NewDevice | AlertKind::UntrustedOnline | AlertKind::DataLimit => true,
+        AlertKind::InternetDown | AlertKind::InternetBack => false,
     }
 }
 
@@ -138,6 +251,25 @@ async fn list_devices(backend: &AppBackend) -> Vec<Device> {
     }
 }
 
+/// The outage going on now, if any.
+async fn outages_now(backend: &AppBackend) -> Vec<Outage> {
+    let now = Timestamp::now();
+    match backend
+        .request(Command::Outages { from: now, to: now })
+        .await
+    {
+        Ok(Reply::Outages(o)) => o,
+        _ => vec![],
+    }
+}
+
+async fn list_networks(backend: &AppBackend) -> Vec<Network> {
+    match backend.request(Command::Networks).await {
+        Ok(Reply::Networks(n)) => n,
+        _ => vec![],
+    }
+}
+
 /// False when the helper could not record it.
 async fn mark_shown(backend: &AppBackend, ids: Vec<i64>) -> bool {
     match backend.request(Command::MarkAlertsShown { ids }).await {
@@ -151,29 +283,29 @@ async fn mark_shown(backend: &AppBackend, ids: Vec<i64>) -> bool {
 
 /// Toasts a live alert event and marks it shown (a no-op in fallback mode).
 pub async fn on_event(backend: &AppBackend, app: &AppHandle, e: &Event) {
-    let Some((alert, device)) = backend.devices().observe(e) else {
+    let Some((alert, device)) = backend.known().observe(e) else {
         return;
     };
     if !wanted(&settings(backend).await, alert.kind) {
         mark_shown(backend, vec![alert.id]).await;
         return;
     }
-    let device = match device {
-        Some(d) => Some(d),
-        None => list_devices(backend)
-            .await
-            .into_iter()
-            .find(|d| d.id == alert.device),
+    let device = match (device, alert.device) {
+        (None, Some(id)) => {
+            let devices = list_devices(backend).await;
+            devices.into_iter().find(|d| d.id == id)
+        }
+        (device, _) => device,
     };
-    if let Some(d) = device {
+    if let Some((title, body)) = alert_text(&alert, device.as_ref()) {
         let limiter = backend.toasts();
         let (show, first_held) = {
             let mut l = limiter.lock().unwrap_or_else(|p| p.into_inner());
-            let show = l.admit(lanhawk_core::Timestamp::now().0);
+            let show = l.admit(Timestamp::now().0);
             (show, !show && l.suppressed == 1)
         };
         if show {
-            notify(app, &alert, &d);
+            toast(app, &title, &body);
         } else if first_held {
             // One summary per burst, once the window has passed.
             let app = app.clone();
@@ -223,10 +355,23 @@ where
     (first, total)
 }
 
-/// After connecting: toast what was raised while the app was closed.
-pub async fn replay(backend: &AppBackend, app: &AppHandle) {
+/// Asks how things stand. Needed after connecting, and whenever events were
+/// missed: the end of an outage could be among them.
+pub async fn learn(backend: &AppBackend) -> Vec<Device> {
     let devices = list_devices(backend).await;
-    backend.devices().replace(devices.clone());
+    let outages = outages_now(backend).await;
+    let mut networks = list_networks(backend).await;
+    if backend.settle(&networks).await {
+        networks = list_networks(backend).await;
+    }
+    backend.known().replace(devices.clone(), &outages, networks);
+    devices
+}
+
+/// After connecting: learn how things stand, and toast what was raised while
+/// the app was closed.
+pub async fn replay(backend: &AppBackend, app: &AppHandle) {
+    let devices = learn(backend).await;
     let fetch = || async {
         match backend.request(Command::UnshownAlerts).await {
             Ok(Reply::Alerts(a)) => Some(a),
@@ -235,11 +380,12 @@ pub async fn replay(backend: &AppBackend, app: &AppHandle) {
     };
     let mark = |ids: Vec<i64>| mark_shown(backend, ids);
     let prefs = settings(backend).await;
-    let (first, total) = drain_unshown(fetch, mark, |k| wanted(&prefs, k)).await;
-    let by_id: HashMap<DeviceId, &Device> = devices.iter().map(|d| (d.id, d)).collect();
+    let want = |k| lasting(k) && wanted(&prefs, k);
+    let (first, total) = drain_unshown(fetch, mark, want).await;
     for a in &first {
-        if let Some(d) = by_id.get(&a.device) {
-            notify(app, a, d);
+        let device = devices.iter().find(|d| Some(d.id) == a.device);
+        if let Some((title, body)) = alert_text(a, device) {
+            toast(app, &title, &body);
         }
     }
     if total > first.len() {
@@ -266,6 +412,7 @@ mod tests {
             hostname: None,
             vendor: None,
             device_type: DeviceType::Unknown,
+            type_by_user: false,
             first_seen: Timestamp(0),
             last_seen: Timestamp(0),
             online: true,
@@ -280,9 +427,18 @@ mod tests {
         Alert {
             id: 1,
             ts: Timestamp(0),
-            device: DeviceId(3),
+            device: Some(DeviceId(3)),
             kind,
+            value: None,
             shown: false,
+        }
+    }
+
+    fn network_alert(kind: AlertKind, value: Option<i64>) -> Alert {
+        Alert {
+            device: None,
+            value,
+            ..alert(kind)
         }
     }
 
@@ -290,21 +446,141 @@ mod tests {
     fn alert_body_prefers_label() {
         let mut d = device();
         let new = alert(AlertKind::NewDevice);
+        let body = |d: &Device| alert_text(&new, Some(d)).unwrap().1;
         assert_eq!(
-            alert_text(&new, &d),
-            (
-                "New device on your network".to_owned(),
-                "da:00:00:00:00:09 (192.168.1.44)".to_owned()
-            )
+            alert_text(&new, Some(&d)).unwrap().0,
+            "New device on your network"
         );
+        assert_eq!(body(&d), "da:00:00:00:00:09 (192.168.1.44)");
         d.vendor = Some("Apple, Inc.".into());
-        assert_eq!(alert_text(&new, &d).1, "Apple, Inc. (192.168.1.44)");
+        assert_eq!(body(&d), "Apple, Inc. (192.168.1.44)");
         d.hostname = Some("pixel-8".into());
-        assert_eq!(alert_text(&new, &d).1, "pixel-8 (192.168.1.44)");
+        assert_eq!(body(&d), "pixel-8 (192.168.1.44)");
         d.label = Some("Sam's phone".into());
-        let (title, body) = alert_text(&alert(AlertKind::UntrustedOnline), &d);
-        assert_eq!(title, "Untrusted device online");
-        assert_eq!(body, "Sam's phone (192.168.1.44)");
+        assert_eq!(body(&d), "Sam's phone (192.168.1.44)");
+        d.ip = None;
+        assert_eq!(body(&d), "Sam's phone");
+        let untrusted = alert_text(&alert(AlertKind::UntrustedOnline), Some(&d)).unwrap();
+        assert_eq!(untrusted.0, "Untrusted device online");
+        assert_eq!(alert_text(&new, None), None);
+    }
+
+    #[test]
+    fn alerts_about_the_network_need_no_device() {
+        let text = |kind, value| alert_text(&network_alert(kind, value), None).unwrap();
+        assert_eq!(
+            text(AlertKind::InternetDown, None).0,
+            "No internet connection"
+        );
+        assert_eq!(
+            text(AlertKind::InternetBack, Some(754_000)).1,
+            "It was down for 13 minutes."
+        );
+        assert_eq!(
+            text(AlertKind::DataLimit, Some(80)).0,
+            "80% of your data plan is used"
+        );
+        assert_eq!(
+            text(AlertKind::DataLimit, Some(100)).0,
+            "Your data plan is used up"
+        );
+    }
+
+    #[test]
+    fn length_in_words() {
+        const MIN: i64 = 60_000;
+        for (ms, want) in [
+            (25_000, "less than a minute"),
+            (35_000, "1 minute"),
+            (2 * MIN, "2 minutes"),
+            (60 * MIN, "1 hour"),
+            (121 * MIN, "2 hours 1 minute"),
+        ] {
+            assert_eq!(length(ms), want);
+        }
+    }
+
+    #[test]
+    fn a_network_without_an_answer_is_asked_about_once() {
+        let known = Known::default();
+        let network = |last, scan| Network {
+            gateway: GatewayInfo {
+                ip: Ipv4Addr::new(192, 168, 1, 1),
+                mac: Mac([2, 0, 0, 0, 0, last]),
+            },
+            adapters: vec!["Wi-Fi".into()],
+            scan,
+        };
+        let on = |networks: &[Network]| {
+            known.observe(&Event::Networks(networks.to_vec()));
+            (known.must_ask(), known.standing().not_scanned)
+        };
+        assert_eq!(on(&[]), (false, false));
+        assert_eq!(on(&[network(1, None)]), (true, true));
+        assert_eq!(on(&[network(1, None)]), (false, true));
+        assert_eq!(on(&[network(1, Some(false))]), (false, true));
+        assert_eq!(on(&[network(1, Some(true))]), (false, false));
+        // A second network next to an allowed one.
+        let both = [network(1, Some(true)), network(2, None)];
+        assert_eq!(on(&both), (true, false));
+        known.replace(vec![], &[], vec![]);
+        assert_eq!(on(&both), (false, false));
+    }
+
+    #[test]
+    fn known_follows_devices_and_outages() {
+        let known = Known::default();
+        let outage = |end| Outage {
+            id: 1,
+            start: Timestamp(5),
+            end,
+            scope: OutageScope::Router,
+        };
+        let standing = || {
+            let now = known.standing();
+            (now.online, now.outage)
+        };
+        known.replace(vec![device()], &[outage(Some(Timestamp(9)))], vec![]);
+        assert_eq!(standing(), (1, None));
+        known.replace(vec![device()], &[outage(None)], vec![]);
+        assert_eq!(standing(), (1, Some(OutageScope::Router)));
+
+        known.observe(&Event::Outage(outage(Some(Timestamp(9)))));
+        let second = Device {
+            id: DeviceId(4),
+            ..device()
+        };
+        known.observe(&Event::NewDevice(second));
+        assert_eq!(standing(), (2, None));
+
+        let (id, at) = (DeviceId(4), Timestamp(10));
+        known.observe(&Event::DeviceLost { id, at });
+        assert_eq!(standing().0, 1);
+
+        let named = |known: &Known| {
+            let seen = known.observe(&Event::Alert(alert(AlertKind::NewDevice)));
+            seen.unwrap().1.map(|d| d.id)
+        };
+        assert_eq!(named(&known), Some(DeviceId(3)));
+        known.observe(&Event::DeviceForgotten { id: DeviceId(3) });
+        assert_eq!(named(&known), None);
+    }
+
+    #[test]
+    fn an_outage_whose_end_was_missed_is_forgotten() {
+        let backend = AppBackend::new();
+        backend.known().observe(&Event::Outage(Outage {
+            id: 1,
+            start: Timestamp(5),
+            end: None,
+            scope: OutageScope::Internet,
+        }));
+        assert_eq!(
+            backend.known().standing().outage,
+            Some(OutageScope::Internet)
+        );
+        tauri::async_runtime::block_on(learn(&backend));
+        assert_eq!(backend.known().standing().outage, None);
     }
 
     #[test]
@@ -316,16 +592,6 @@ mod tests {
         assert_eq!(l.take_suppressed(), 2);
         assert_eq!(l.take_suppressed(), 0);
         assert!(l.admit(TOAST_WINDOW_MS));
-    }
-
-    #[test]
-    fn alert_body_without_ip() {
-        let mut d = device();
-        d.ip = None;
-        assert_eq!(
-            alert_text(&alert(AlertKind::NewDevice), &d).1,
-            "da:00:00:00:00:09"
-        );
     }
 
     #[test]
@@ -357,13 +623,51 @@ mod tests {
     }
 
     #[test]
+    fn each_switch_mutes_its_own_alerts() {
+        use AlertKind::*;
+        let all = [
+            NewDevice,
+            UntrustedOnline,
+            InternetDown,
+            InternetBack,
+            DataLimit,
+        ];
+        let muted = |change: fn(&mut Settings)| {
+            let mut s = Settings::default();
+            assert!(all.iter().all(|&k| wanted(&s, k)));
+            change(&mut s);
+            all.into_iter()
+                .filter(|&k| !wanted(&s, k))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(muted(|s| s.notify_new_device = false), [NewDevice]);
+        assert_eq!(muted(|s| s.notify_untrusted = false), [UntrustedOnline]);
+        assert_eq!(
+            muted(|s| s.notify_internet = false),
+            [InternetDown, InternetBack]
+        );
+        assert_eq!(muted(|s| s.notify_data_limit = false), [DataLimit]);
+    }
+
+    #[test]
+    fn a_past_outage_is_no_news_at_the_next_start() {
+        for (kind, news) in [
+            (AlertKind::NewDevice, true),
+            (AlertKind::UntrustedOnline, true),
+            (AlertKind::DataLimit, true),
+            (AlertKind::InternetDown, false),
+            (AlertKind::InternetBack, false),
+        ] {
+            assert_eq!(lasting(kind), news, "{kind:?}");
+        }
+    }
+
+    #[test]
     fn muted_kinds_are_marked_but_not_toasted() {
         let off = Settings {
             notify_new_device: false,
             ..Settings::default()
         };
-        assert!(!wanted(&off, AlertKind::NewDevice));
-        assert!(wanted(&off, AlertKind::UntrustedOnline));
         let left = std::cell::Cell::new(true);
         let fetch = || {
             let batch = if left.get() {

@@ -1,17 +1,9 @@
-import { useMemo, useRef } from "react";
-import type uPlot from "uplot";
+import { useMemo } from "react";
+import { assignColors } from "../chartData";
 import { bytes } from "../format";
 import type { UsageSeries } from "../types";
-import { Chart, axis, cssVar, seriesColors } from "./Chart";
-
-/** Nine distinct series colours from the tokens, then fixed hues; "Other" is grey. */
-export function usageColors(): string[] {
-  return [...seriesColors(), "#f472b6", "#2dd4bf", "#fb923c", "#a3e635"];
-}
-
-function colorFor(i: number, isOther: boolean): string {
-  return isOther ? cssVar("--text-muted") : usageColors()[i % usageColors().length]!;
-}
+import type { UsageKind } from "../usage";
+import { StackedBars } from "./StackedBars";
 
 function summaryText(s: UsageSeries): string {
   const sums = s.series.map((x) => ({ name: x.name, sum: x.totals.reduce((a, b) => a + b, 0) }));
@@ -21,57 +13,29 @@ function summaryText(s: UsageSeries): string {
   return `${bytes(all)} in total. Most: ${top.name}, ${bytes(top.sum)}.`;
 }
 
-/** Stacked area of the top apps or devices plus Other; the legend scrubs per bucket. */
-export function UsageChart({ series }: { series: UsageSeries }) {
-  const raw = useRef(series);
-  raw.current = series;
-  const signature = `${series.bucket}|${series.series.map((x) => x.id ?? "other").join(",")}`;
+/** The last colours, so an app looks the same in every range. */
+const lastColors: Record<UsageKind, ReadonlyMap<number, number>> = { app: new Map(), device: new Map() };
 
-  const options = useMemo<Omit<uPlot.Options, "width" | "height">>(() => {
-    const s = raw.current;
-    // Cumulative series are drawn from the top of the stack down, so each
-    // band paints over the ones above it.
-    const order = s.series.map((_, i) => s.series.length - 1 - i);
-    return {
-      ms: 1,
-      cursor: { drag: { x: false, y: false } },
-      scales: { y: { range: (_u, _min, max) => [0, Math.max(1, (max ?? 0) * 1.1)] } },
-      axes: [axis(), axis({ size: 64, values: (_u, v) => v.map((n) => bytes(n)) })],
-      series: [
-        {},
-        ...order.map((i) => {
-          const x = s.series[i]!;
-          const c = colorFor(i, x.id === null);
-          return {
-            label: x.name,
-            stroke: c,
-            fill: `color-mix(in srgb, ${c} 55%, transparent)`,
-            width: 1,
-            points: { show: false },
-            value: (_u: uPlot, _v: number | null, _si: number, di: number | null) =>
-              di === null ? "—" : bytes(raw.current.series[i]?.totals[di] ?? 0),
-          };
-        }),
-      ],
-    };
-    // Rebuilt only when the set of series changes; data updates go through setData.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [signature]);
-
-  const data = useMemo<uPlot.AlignedData>(() => {
-    const n = series.series.length;
-    const cum: number[][] = [];
-    for (let i = 0; i < n; i++) {
-      const own = series.series[i]!.totals;
-      cum.push(own.map((v, k) => v + (i > 0 ? cum[i - 1]![k]! : 0)));
-    }
-    return [series.starts, ...cum.reverse()];
-  }, [series]);
-
+/** Bars of the top apps or devices plus "Other". */
+export function UsageChart({ kind, series, stale }: { kind: UsageKind; series: UsageSeries; stale: boolean }) {
+  const stacks = useMemo(() => {
+    const ids = series.series.flatMap((x) => (x.id === null ? [] : [x.id]));
+    const colors = assignColors(ids, lastColors[kind]);
+    lastColors[kind] = colors;
+    return series.series.map((x) => ({
+      label: x.name,
+      color: x.id === null ? null : (colors.get(x.id) ?? null),
+      values: x.totals,
+    }));
+  }, [kind, series]);
   return (
-    <figure>
-      <Chart key={signature} options={options} data={data} height={240} />
-      <figcaption className="sr-only">{summaryText(series)}</figcaption>
-    </figure>
+    <StackedBars
+      starts={series.starts}
+      bucket={series.bucket}
+      stacks={stacks}
+      height={240}
+      summary={summaryText(series)}
+      stale={stale}
+    />
   );
 }

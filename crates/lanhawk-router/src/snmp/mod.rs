@@ -1,11 +1,10 @@
 //! SNMP v2c and v3: router model, its ARP table and internet byte totals.
 
-mod ber;
 mod usm;
 
+use crate::ber::{self, OCTETS, Oid, Reader, Value, int, oid, seq, tlv};
 use crate::{RouterAdapter, RouterError, RouterReading};
 use async_trait::async_trait;
-use ber::{OCTETS, Oid, Reader, Value, int, oid, seq, tlv};
 use lanhawk_core::{
     AdapterKind, Mac, RouterClient, RouterCredentials, Secret, SnmpAuth, WanCounters,
 };
@@ -20,6 +19,8 @@ pub const PORT: u16 = 161;
 const DEFAULT_COMMUNITY: &str = "public";
 
 const SYS_DESCR: &[u32] = &[1, 3, 6, 1, 2, 1, 1, 1, 0];
+/// Hundredths of a second.
+const SYS_UPTIME: &[u32] = &[1, 3, 6, 1, 2, 1, 1, 3, 0];
 /// `ipNetToMediaPhysAddress.<ifIndex>.<a>.<b>.<c>.<d>`
 const ARP_MAC: &[u32] = &[1, 3, 6, 1, 2, 1, 4, 22, 1, 2];
 /// `ipRouteIfIndex.0.0.0.0`: the interface of the default route.
@@ -44,6 +45,9 @@ const BULK: i64 = 20;
 const TRIES: u32 = 2;
 const REPLY_WAIT: Duration = Duration::from_millis(1500);
 const MAX_MSG: i64 = 65_507;
+/// The longest engine id (RFC 3411 5, SnmpEngineID). It goes into every
+/// request, which a longer one could make too large to send.
+const MAX_ENGINE_ID: usize = 32;
 const USM: i64 = 3;
 
 type Row = (Oid, Value);
@@ -197,7 +201,10 @@ impl User {
         header.int()?;
         let flags = *header.expect(OCTETS)?.first()?;
         let mut p = Reader(m.expect(OCTETS)?).seq()?;
-        let engine = p.expect(OCTETS)?.to_vec();
+        let engine = p
+            .expect(OCTETS)
+            .filter(|e| e.len() <= MAX_ENGINE_ID)?
+            .to_vec();
         let boots = u32::try_from(p.int()?).ok()?;
         let time = u32::try_from(p.int()?).ok()?;
         p.expect(OCTETS)?;
@@ -442,6 +449,7 @@ fn arp_clients(rows: Vec<Row>, wan_if: Option<u32>) -> Vec<RouterClient> {
                 mac,
                 ip: ip.map(Ipv4Addr::from),
                 name: None,
+                online: true,
             });
         }
     }
@@ -504,14 +512,22 @@ async fn wan_interface(c: &mut Client) -> Result<Option<u32>, RouterError> {
         }))
 }
 
-async fn wan_counters(c: &mut Client, ifx: u32) -> Result<Option<WanCounters>, RouterError> {
+async fn wan_counters(
+    c: &mut Client,
+    ifx: u32,
+    uptime_secs: Option<u64>,
+) -> Result<Option<WanCounters>, RouterError> {
     let at = |base: &[u32]| [base, &[ifx]].concat();
     // 64-bit counters first; 32-bit ones wrap within minutes on fast links.
     for (rx, tx) in [(IF_HC_IN, IF_HC_OUT), (IF_IN, IF_OUT)] {
         if let (Value::Unsigned(rx), Value::Unsigned(tx)) =
             (c.get(&at(rx)).await?, c.get(&at(tx)).await?)
         {
-            return Ok(Some(WanCounters { rx, tx }));
+            return Ok(Some(WanCounters {
+                rx,
+                tx,
+                uptime_secs,
+            }));
         }
     }
     Ok(None)
@@ -529,9 +545,13 @@ impl RouterAdapter for Snmp {
             None => Client::new(self.addr, self.security()?).await?,
         };
         let model = first_line(c.get(SYS_DESCR).await?);
+        let uptime_secs = match c.get(SYS_UPTIME).await? {
+            Value::Unsigned(t) => Some(t / 100),
+            _ => None,
+        };
         let wan_if = wan_interface(&mut c).await?;
         let wan = match wan_if {
-            Some(i) => wan_counters(&mut c, i).await?,
+            Some(i) => wan_counters(&mut c, i, uptime_secs).await?,
             None => None,
         };
         let clients = arp_clients(c.walk(ARP_MAC).await?, wan_if);
@@ -541,6 +561,7 @@ impl RouterAdapter for Snmp {
             // Routers without this table answer with no rows.
             clients: (!clients.is_empty()).then_some(clients),
             wan,
+            uptime_secs,
             ..RouterReading::default()
         })
     }

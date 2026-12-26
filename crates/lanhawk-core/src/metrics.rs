@@ -51,3 +51,25 @@ pub struct SampleRollup {
     pub max_ms: Option<f64>,
     pub avg_jitter_ms: Option<f64>,
 }
+
+/// Most outages one reply carries.
+pub const OUTAGES_REPLY_MAX: usize = 1000;
+
+/// What stopped answering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutageScope {
+    /// The router answered, public hosts did not: the provider's side.
+    Internet,
+    /// The router was silent too: the router itself, a cable or the Wi-Fi.
+    Router,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Outage {
+    pub id: i64,
+    pub start: Timestamp,
+    /// `None` while it lasts.
+    pub end: Option<Timestamp>,
+    pub scope: OutageScope,
+}

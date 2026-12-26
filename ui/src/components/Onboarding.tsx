@@ -1,86 +1,97 @@
-import { useEffect, useRef, useState } from "react";
-import { Check, CircleDashed, TriangleAlert } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Check, CircleDashed, Info, TriangleAlert, type LucideIcon } from "lucide-react";
 import { api, errorText } from "../api";
+import { useNetworks } from "../networks";
 import { setPrefs } from "../prefs";
+import { networkName } from "../scanState";
 import { useHelperState } from "../store";
-import type { WifiStatus } from "../types";
+import type { HelperState, WifiStatus } from "../types";
+import { reloadWifi, useWifi } from "../wifi";
 import { AutostartRow } from "./AutostartRow";
+import { Button } from "./Button";
+import { DataPlanSettings } from "./DataPlanSettings";
+import { Dialog } from "./Dialog";
+import { fallbackText } from "./FallbackBanner";
+import { NetworkAnswer } from "./NetworkBanner";
+import { NotificationSettings } from "./NotificationSettings";
+import { RepairButton } from "./RepairButton";
 import { RouterPanel } from "./RouterPanel";
-import { SettingSelect, SettingSwitch } from "./SettingRow";
+import { SpeedSchedule } from "./SpeedSchedule";
 
 const STEPS = [
   { title: "Welcome to Lanhawk", body: Welcome },
+  { title: "Your network", body: NetworkStep },
   { title: "Your router", body: RouterStep },
   { title: "Wi-Fi details", body: WifiStep },
-  { title: "Speed tests", body: SpeedStep },
+  { title: "Data plan and speed tests", body: DataStep },
   { title: "Notifications", body: NotifyStep },
 ] as const;
 
 /** First-run guide. Every step can be skipped and found again in Settings. */
 export function Onboarding() {
-  const dialog = useRef<HTMLDialogElement>(null);
-  const heading = useRef<HTMLHeadingElement>(null);
   const [step, setStep] = useState(0);
   const { title, body: Body } = STEPS[step]!;
   const last = step === STEPS.length - 1;
-
-  // A modal <dialog> keeps focus inside and makes the page behind it inert.
-  useEffect(() => {
-    if (!dialog.current?.open) dialog.current?.showModal();
-  }, []);
-  useEffect(() => heading.current?.focus(), [step]);
-
   const finish = () => setPrefs({ onboarded: true });
 
   return (
-    <dialog
-      ref={dialog}
-      aria-labelledby="guide-title"
-      // Escape skips the guide, like the button does.
-      onCancel={(e) => {
-        e.preventDefault();
-        finish();
-      }}
-      className="m-auto w-[44rem] max-w-[calc(100vw-4rem)] rounded-card border border-line bg-surface p-0 text-fg shadow-2xl backdrop:bg-black/60"
-    >
-      <div className="flex min-h-[26rem] flex-col p-7">
-        <p className="text-sm text-muted">
+    <Dialog title={title} onClose={finish} keepOpen className="w-[46rem]">
+      <div className="-mx-6 mt-4 min-h-72 overflow-auto px-6">
+        <Body />
+      </div>
+      <div className="mt-6 flex items-center gap-2">
+        {!last && (
+          <button type="button" onClick={finish} className="rounded-lg px-2 py-1.5 text-sm text-muted hover:text-fg">
+            Skip setup
+          </button>
+        )}
+        <p className="ml-auto pr-2 text-sm text-muted">
           Step {step + 1} of {STEPS.length}
         </p>
-        <h2 id="guide-title" ref={heading} tabIndex={-1} className="mt-1 text-2xl font-semibold outline-none">
-          {title}
-        </h2>
-        <div className="mt-4 flex-1">
-          <Body />
-        </div>
-        <div className="mt-6 flex items-center justify-between text-sm">
-          {!last && (
-            <button type="button" onClick={finish} className="rounded-lg px-3 py-2 text-muted hover:text-fg">
-              Skip setup
-            </button>
-          )}
-          <div className="ml-auto flex gap-2">
-            {step > 0 && (
-              <button
-                type="button"
-                onClick={() => setStep(step - 1)}
-                className="rounded-lg border border-line px-4 py-2 hover:bg-surface-2"
-              >
-                Back
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => (last ? finish() : setStep(step + 1))}
-              className="rounded-lg bg-accent/10 px-4 py-2 font-medium text-accent hover:bg-accent/15"
-            >
-              {last ? "Finish" : "Next"}
-            </button>
-          </div>
-        </div>
+        {step > 0 && <Button onClick={() => setStep(step - 1)}>Back</Button>}
+        <Button look="primary" onClick={() => (last ? finish() : setStep(step + 1))}>
+          {last ? "Finish" : "Next"}
+        </Button>
       </div>
-    </dialog>
+    </Dialog>
   );
+}
+
+const TONE = {
+  good: { icon: Check, tone: "text-good" },
+  warn: { icon: TriangleAlert, tone: "text-warn" },
+  info: { icon: Info, tone: "text-muted" },
+  wait: { icon: CircleDashed, tone: "text-muted" },
+} satisfies Record<string, { icon: LucideIcon; tone: string }>;
+interface State {
+  tone: keyof typeof TONE;
+  text: string;
+}
+
+/** Whether a part of the setup works already. */
+function Status({ tone, text, children }: State & { children?: React.ReactNode }) {
+  const { icon: Icon, tone: color } = TONE[tone];
+  return (
+    <div className="flex items-center gap-3 rounded-lg bg-surface-2 p-4" aria-live="polite">
+      <Icon className={`size-5 shrink-0 ${color}`} aria-hidden />
+      <span className="flex-1">{text}</span>
+      {children}
+    </div>
+  );
+}
+
+function serviceState(helper: HelperState): State {
+  switch (helper.type) {
+    case "connected":
+      return {
+        tone: "good",
+        text: "The background service is running. It keeps watching while this window is closed.",
+      };
+    case "connecting":
+      return { tone: "wait", text: "Connecting to the background service…" };
+    case "fallback":
+      return { tone: "warn", text: fallbackText(helper.data.reason) };
+  }
 }
 
 function Welcome() {
@@ -92,38 +103,50 @@ function Welcome() {
         Lanhawk shows who is on your network, how fast it is, and what uses your data. Everything stays on
         this PC.
       </p>
-      <div className="flex items-center gap-3 rounded-lg bg-surface-2 p-4" aria-live="polite">
-        {helper.type === "connected" ? (
-          <Check className="size-5 text-good" aria-hidden />
-        ) : helper.type === "connecting" ? (
-          <CircleDashed className="size-5 text-muted" aria-hidden />
-        ) : (
-          <TriangleAlert className="size-5 text-warn" aria-hidden />
-        )}
-        <span className="flex-1">
-          {helper.type === "connected"
-            ? "The background service is running. It keeps watching while this window is closed."
-            : helper.type === "connecting"
-              ? "Connecting to the background service…"
-              : "The background service isn't running. Lanhawk needs it for history, usage and alerts."}
-        </span>
-        {helper.type === "fallback" && (
-          <button
-            type="button"
-            onClick={() =>
-              api.repairHelper().then(
-                () => setError(null),
-                (e: unknown) => setError(errorText(e)),
-              )
-            }
-            className="rounded-lg border border-warn/50 px-3 py-1 text-sm font-medium text-warn hover:bg-warn/10"
-          >
-            Repair
-          </button>
-        )}
-      </div>
+      <Status {...serviceState(helper)}>
+        {helper.type === "fallback" && <RepairButton onError={setError} />}
+      </Status>
       {error && <p className="text-sm text-bad">{error}</p>}
       <AutostartRow />
+    </div>
+  );
+}
+
+const ANSWERED = {
+  yes: { tone: "good", text: "Lanhawk scans this network." },
+  no: { tone: "info", text: "Lanhawk leaves this network alone." },
+  open: { tone: "wait", text: "Is this your network?" },
+} satisfies Record<string, State>;
+
+function NetworkStep() {
+  const networks = useNetworks();
+  const [error, setError] = useState<string | null>(null);
+  return (
+    <div className="flex flex-col gap-4">
+      <p className="text-muted">
+        To find devices, Lanhawk asks every address on the network and looks at the router. Allow that only on a
+        network that is yours or that you may check, not at work or in a hotel. Lanhawk asks once for each network.
+      </p>
+      {networks?.length ? (
+        networks.map((n) => {
+          const { tone, text } = ANSWERED[n.scan === null ? "open" : n.scan ? "yes" : "no"];
+          return (
+            <Status key={`${n.gateway.mac} ${n.gateway.ip}`} tone={tone} text={`${text} (${networkName(n)})`}>
+              <NetworkAnswer network={n} onError={setError} />
+            </Status>
+          );
+        })
+      ) : (
+        <Status tone="wait" text="Looking for your network. Lanhawk asks here or in a banner as soon as it finds one." />
+      )}
+      {error && (
+        <p role="alert" className="text-sm text-bad">
+          {error}
+        </p>
+      )}
+      <p className="text-sm text-muted">
+        Pings, speed tests and data use per app work without this. You can change the answer in Settings.
+      </p>
     </div>
   );
 }
@@ -139,71 +162,68 @@ function RouterStep() {
   );
 }
 
+function wifiState(status: WifiStatus | null): State {
+  switch (status?.type) {
+    case undefined:
+      return { tone: "wait", text: "Checking…" };
+    case "ready":
+      return { tone: "good", text: "Lanhawk can read your Wi-Fi signal and channel." };
+    case "no_adapter":
+      return { tone: "info", text: "This PC has no Wi-Fi adapter, so there is nothing to set up." };
+    case "radio_off":
+      return { tone: "info", text: "Wi-Fi is turned off. Details appear when it is on." };
+    case "location_denied":
+      return { tone: "warn", text: "Windows hides Wi-Fi names from apps until you allow location access." };
+    case "error":
+      return { tone: "warn", text: status!.data };
+  }
+}
+
 function WifiStep() {
-  const [status, setStatus] = useState<WifiStatus | null>(null);
+  const status = useWifi();
   const [error, setError] = useState<string | null>(null);
 
   // Checked again when the user comes back from Windows Settings.
   useEffect(() => {
-    const check = () => {
-      api.wifiSnapshot().then(setStatus, (e: unknown) => setError(errorText(e)));
-    };
-    check();
-    window.addEventListener("focus", check);
-    return () => window.removeEventListener("focus", check);
+    reloadWifi();
+    window.addEventListener("focus", reloadWifi);
+    return () => window.removeEventListener("focus", reloadWifi);
   }, []);
 
-  const text = !status
-    ? "Checking…"
-    : status.type === "ready"
-      ? "Lanhawk can read your Wi-Fi signal and channel."
-      : status.type === "no_adapter"
-        ? "This PC has no Wi-Fi adapter, so there is nothing to set up."
-        : status.type === "radio_off"
-          ? "Wi-Fi is turned off. Details appear when it is on."
-          : status.type === "location_denied"
-            ? "Windows hides Wi-Fi names from apps until you allow location access."
-            : status.data;
   return (
     <div className="flex flex-col gap-4">
       <p className="text-muted">
-        Windows treats nearby Wi-Fi names as location data. Lanhawk uses them only to show signal, channel
-        and congestion; it never works out or stores where you are.
+        Windows treats nearby Wi-Fi names as location data. Lanhawk uses them only to show signal, channel,
+        congestion and protection; it never works out or stores where you are.
       </p>
-      <p className="rounded-lg bg-surface-2 p-4" aria-live="polite">
-        {text}
-      </p>
+      <Status {...wifiState(status)} />
       {status?.type === "location_denied" && (
-        <button
-          type="button"
+        <Button
           onClick={() => void api.openLocationSettings().catch((e: unknown) => setError(errorText(e)))}
-          className="self-start rounded-lg border border-line px-4 py-2 text-sm hover:bg-surface-2"
+          className="self-start"
         >
           Open location settings
-        </button>
+        </Button>
       )}
       {error && <p className="text-sm text-bad">{error}</p>}
     </div>
   );
 }
 
-function SpeedStep() {
+function DataStep() {
   return (
-    <div className="flex flex-col gap-4">
+    <div>
       <p className="text-muted">
-        Speed tests use Cloudflare's servers, which see your IP address. A test sends and receives as much as
-        your connection allows for a few seconds, so mind a data limit. Nothing runs until you start one or
-        choose a schedule here.
+        If your internet plan has a monthly limit, Lanhawk counts what you use and warns you in time.
       </p>
-      <SettingSelect
-        name="speedtest_every_hours"
-        label="Automatic speed tests"
-        options={[
-          [null, "Off"],
-          [6, "Every 6 hours"],
-          [24, "Every day"],
-        ]}
-      />
+      <div className="mt-2 divide-y divide-line">
+        <DataPlanSettings />
+        <SpeedSchedule />
+      </div>
+      <p className="mt-2 text-sm text-muted">
+        Speed tests use Cloudflare's servers, which see your IP address. A test sends and receives as much as
+        your connection allows for a few seconds. Nothing runs until you start one or choose a schedule.
+      </p>
     </div>
   );
 }
@@ -214,13 +234,8 @@ function NotifyStep() {
       <p className="text-muted">
         Mark the devices you know as trusted, and Lanhawk tells you about the rest.
       </p>
-      <div className="mt-3 divide-y divide-line">
-        <SettingSwitch name="notify_new_device" label="New devices" hint="Something joins for the first time." />
-        <SettingSwitch
-          name="notify_untrusted"
-          label="Untrusted devices"
-          hint="A device you haven't trusted comes back online."
-        />
+      <div className="mt-2 divide-y divide-line">
+        <NotificationSettings />
       </div>
     </div>
   );

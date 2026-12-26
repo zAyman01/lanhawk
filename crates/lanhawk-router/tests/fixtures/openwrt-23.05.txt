@@ -4,6 +4,9 @@ DISTRIB_RELEASE='23.05.5'
 DISTRIB_TARGET='mvebu/cortexa9'
 @@model
 Linksys WRT3200ACM
+@@asus
+@@uptime
+351735.47 1385000.11
 @@leases
 1766433600 da:a1:19:11:22:33 192.168.1.142 pixel-8 01:da:a1:19:11:22:33
 1766433601 3c:22:fb:44:55:66 192.168.1.20 * 01:3c:22:fb:44:55:66
@@ -13,9 +16,18 @@ fe80::d8a1:19ff:fe11:2233 dev br-lan lladdr da:a1:19:11:22:33 STALE
 192.168.1.77 dev br-lan  FAILED
 192.168.1.30 dev br-lan lladdr b8:27:eb:77:88:99 STALE
 203.0.113.1 dev eth0.2 lladdr 00:01:5c:aa:bb:cc REACHABLE
+@@addr
+1: lo    inet 127.0.0.1/8 scope host lo\       valid_lft forever preferred_lft forever
+4: eth0.2    inet 203.0.113.50/24 brd 203.0.113.255 scope global eth0.2\       valid_lft forever preferred_lft forever
+7: br-lan    inet 192.168.1.1/24 brd 192.168.1.255 scope global br-lan\       valid_lft forever preferred_lft forever
+@@route
+Iface	Destination	Gateway 	Flags	RefCnt	Use	Metric	Mask		MTU	Window	IRTT
+eth0.2	00000000	017100CB	0003	0	0	0	00000000	0	0	0
+br-lan	0001A8C0	00000000	0001	0	0	0	00FFFFFF	0	0	0
 @@wan
 {
 	"up": true,
+	"uptime": 86400,
 	"l3_device": "eth0.2",
 	"proto": "dhcp",
 	"device": "eth0.2",
@@ -27,6 +39,18 @@ Inter-|   Receive                                                |  Transmit
     lo: 1000 10 0 0 0 0 0 0 1000 10 0 0 0 0 0 0
 br-lan: 55555 100 0 0 0 0 0 0 66666 100 0 0 0 0 0 0
 eth0.2:98765432100 80000 0 0 0 0 0 0 1234567890 70000 0 0 0 0 0 0
+@@firewall
+firewall.@defaults[0]=defaults
+firewall.@defaults[0].input='REJECT'
+firewall.@redirect[0]=redirect
+firewall.@redirect[0].dest='lan'
+firewall.@redirect[0].target='DNAT'
+firewall.@redirect[0].name='Home server'
+firewall.@redirect[0].src='wan'
+firewall.@redirect[0].proto='tcp'
+firewall.@redirect[0].src_dport='8443'
+firewall.@redirect[0].dest_ip='192.168.1.30'
+firewall.@redirect[0].dest_port='443'
 @@nlbw
 {"columns":["mac","conns","rx_bytes","rx_pkts","tx_bytes","tx_pkts"],"data":[["da:a1:19:11:22:33",120,5368709120,4000000,104857600,900000],["3c:22:fb:44:55:66",7,2048,10,1024,9],["00:00:00:00:00:00",1,99,1,99,1]]}
 @@end

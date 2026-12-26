@@ -1,56 +1,28 @@
-// Router status, fetched at start and on `lanhawk://resync`, then kept live
-// by `router_status` events.
+// Router status, kept live by `router_status` events.
 
-import { useSyncExternalStore } from "react";
-import { api, onLanEvent, onResync } from "./api";
+import { api, onLanEvent } from "./api";
+import { shared } from "./shared";
 import type { AdapterKind, RouterStatus } from "./types";
 
 export const ADAPTER_LABEL: Record<AdapterKind, string> = {
-  openwrt: "OpenWrt",
+  ssh: "SSH",
+  fritzbox: "FRITZ!Box",
+  mikrotik: "MikroTik",
+  zte: "ZTE",
   snmp: "SNMP",
   upnp_igd: "UPnP",
   passive: "No router access",
 };
 
-let status: RouterStatus | null = null;
-const listeners = new Set<() => void>();
-let started = false;
-let fetchSeq = 0;
-
-function changed(next: RouterStatus) {
-  status = next;
-  for (const l of listeners) l();
-}
-
-async function refetch() {
-  const seq = ++fetchSeq;
-  try {
-    const s = await api.routerStatus();
-    if (seq === fetchSeq) changed(s);
-  } catch (e) {
-    console.error("router_status failed", e);
-  }
-}
-
-function start() {
-  if (started) return;
-  started = true;
+const status = shared<RouterStatus>(api.routerStatus, (s) => {
   void onLanEvent((e) => {
-    if (e.type !== "router_status") return;
-    // Newer than any fetch still running.
-    fetchSeq++;
-    changed(e.data);
+    if (e.type === "router_status") s.set(e.data);
   });
-  void onResync(() => void refetch());
-  void refetch();
-}
+});
 
-function subscribe(cb: () => void): () => void {
-  start();
-  listeners.add(cb);
-  return () => listeners.delete(cb);
-}
+export const useRouter = status.useValue;
 
-export function useRouter(): RouterStatus | null {
-  return useSyncExternalStore(subscribe, () => status);
+/** Whether a login would add data use per device: only these routers count it. */
+export function loginCountsDevices(r: RouterStatus): boolean {
+  return !r.login && r.detected.some((d) => d.kind === "ssh" || d.kind === "mikrotik");
 }

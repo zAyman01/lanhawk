@@ -3,7 +3,7 @@
 use crate::ScanReport;
 use crate::{oui, typeguess};
 use lanhawk_core::registry::DeviceRegistry;
-use lanhawk_core::{AlertKind, DeviceId, Event, Observation};
+use lanhawk_core::{AlertKind, Device, DeviceId, Event, Observation, TypeGuess};
 use std::collections::HashSet;
 use std::net::IpAddr;
 
@@ -15,6 +15,7 @@ pub struct DiscoveryEngine<R: DeviceRegistry> {
     registry: R,
     gateways: Vec<IpAddr>,
     baseline: bool,
+    first_start: bool,
 }
 
 impl<R: DeviceRegistry> DiscoveryEngine<R> {
@@ -23,6 +24,7 @@ impl<R: DeviceRegistry> DiscoveryEngine<R> {
             registry,
             gateways: Vec::new(),
             baseline: false,
+            first_start: false,
         }
     }
 
@@ -36,14 +38,27 @@ impl<R: DeviceRegistry> DiscoveryEngine<R> {
 
     /// After a helper restart every device starts offline, so the first
     /// reports would call each untrusted device "back online". Until the
-    /// next complete sweep, untrusted-online alerts are not raised.
-    pub fn start_baseline(&mut self) {
+    /// next complete sweep, untrusted-online alerts are not raised. On the
+    /// `first_start` every device is new, which is no news either.
+    pub fn start_baseline(&mut self, first_start: bool) {
         self.baseline = true;
+        self.first_start = first_start;
     }
 
     /// Gateway addresses; devices at these are typed as routers.
     pub fn set_gateways(&mut self, gateways: Vec<IpAddr>) {
         self.gateways = gateways;
+    }
+
+    /// The type of a known device by its address, name and maker. What the
+    /// device says about itself is added when it is next seen.
+    pub fn guess(&self, d: &Device) -> TypeGuess {
+        typeguess::guess_type(
+            d.vendor.as_deref(),
+            d.hostname.as_deref(),
+            TypeGuess::UNKNOWN,
+            d.ip.is_some_and(|ip| self.gateways.contains(&ip)),
+        )
     }
 
     pub fn apply(&mut self, report: &ScanReport) -> Result<Vec<Event>, R::Error> {
@@ -57,20 +72,20 @@ impl<R: DeviceRegistry> DiscoveryEngine<R> {
                     .or_else(|| oui::vendor(&obs.mac).map(str::to_owned)),
                 ..obs.clone()
             };
-            let device_type = typeguess::guess_type(
+            let guess = typeguess::guess_type(
                 obs.vendor.as_deref(),
                 obs.hostname.as_deref(),
                 obs.type_hint,
                 self.gateways.contains(&obs.ip),
             );
-            let out = self.registry.observe(&obs, device_type, report.at)?;
+            let out = self.registry.observe(&obs, guess, report.at)?;
             let d = out.device;
             seen.insert(d.id);
             if out.is_new {
                 let id = d.id;
                 let trusted = d.trusted;
                 events.push(Event::NewDevice(d));
-                if !trusted {
+                if !trusted && !self.first_start {
                     let a = self
                         .registry
                         .record_alert(id, AlertKind::NewDevice, report.at)?;
@@ -93,10 +108,16 @@ impl<R: DeviceRegistry> DiscoveryEngine<R> {
                         events.push(Event::Alert(a));
                     }
                 }
+            } else if out.changed {
+                events.push(Event::DeviceUpdated(d));
             }
         }
         if report.complete_sweep {
-            self.baseline = false;
+            // Not even this PC was seen: it has no network itself. When it is
+            // back, so is everyone else, and that is no news either.
+            let cut_off = report.observations.is_empty();
+            self.baseline = cut_off;
+            self.first_start &= cut_off;
             for id in self.registry.online_devices()? {
                 if !seen.contains(&id) {
                     self.registry.mark_offline(id, report.at)?;
@@ -122,7 +143,7 @@ mod tests {
             ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)),
             hostname: None,
             vendor: None,
-            type_hint: None,
+            type_hint: TypeGuess::UNKNOWN,
             source: ObservationSource::Arp,
         }
     }
@@ -146,6 +167,8 @@ mod tests {
     }
 
     const A: &str = "00:11:22:33:44:55";
+    /// This PC, which every sweep sees while it has a network.
+    const PC: &str = "00:11:22:33:44:01";
 
     #[test]
     fn engine_fills_vendor_and_marks_gateway_router() {
@@ -160,6 +183,31 @@ mod tests {
     }
 
     #[test]
+    fn a_name_or_type_learned_later_is_reported() {
+        let mut e = DiscoveryEngine::new(MemoryRegistry::default());
+        e.apply(&sweep(0, &[A])).unwrap();
+        let mut named = sweep(5_000, &[A]);
+        named.complete_sweep = false;
+        named.observations[0].hostname = Some("LivingRoomTV".into());
+        let ev = e.apply(&named).unwrap();
+        let [Event::DeviceUpdated(d)] = &ev[..] else {
+            panic!("{ev:?}")
+        };
+        assert_eq!(d.hostname.as_deref(), Some("LivingRoomTV"));
+        assert_eq!(d.device_type, DeviceType::Tv);
+        assert!(e.apply(&named).unwrap().is_empty());
+    }
+
+    #[test]
+    fn this_pc_going_offline_raises_no_alerts_when_it_is_back() {
+        let mut e = DiscoveryEngine::new(MemoryRegistry::default());
+        e.apply(&sweep(0, &[A])).unwrap();
+        let h = 3 * 3_600_000;
+        e.apply(&sweep(h, &[])).unwrap();
+        assert!(alerts(&e.apply(&sweep(h + 60_000, &[A])).unwrap()).is_empty());
+    }
+
+    #[test]
     fn new_device_emits_new_and_one_alert() {
         let mut e = DiscoveryEngine::new(MemoryRegistry::default());
         let ev = e.apply(&sweep(0, &[A])).unwrap();
@@ -170,16 +218,45 @@ mod tests {
     }
 
     #[test]
+    fn this_pc_is_no_stranger() {
+        let mut e = DiscoveryEngine::new(MemoryRegistry::default());
+        let mut report = sweep(0, &[PC]);
+        report.observations[0].source = ObservationSource::SelfAdapter;
+        let ev = e.apply(&report).unwrap();
+        assert!(matches!(&ev[..], [Event::NewDevice(d)] if d.trusted));
+    }
+
+    #[test]
+    fn devices_found_on_the_very_first_start_raise_no_alert() {
+        const B: &str = "00:11:22:33:44:66";
+        let mut e = DiscoveryEngine::new(MemoryRegistry::default());
+        e.start_baseline(true);
+        // Heard by a listener before the first sweep is over.
+        let partial = ScanReport {
+            complete_sweep: false,
+            ..sweep(0, &[A])
+        };
+        let ev = e.apply(&partial).unwrap();
+        assert!(matches!(&ev[..], [Event::NewDevice(_)]));
+        // Not connected for a moment, then the first real sweep.
+        assert!(alerts(&e.apply(&sweep(1_000, &[])).unwrap()).is_empty());
+        assert!(alerts(&e.apply(&sweep(2_000, &[PC, A])).unwrap()).is_empty());
+        let ev = e.apply(&sweep(60_000, &[PC, A, B])).unwrap();
+        assert_eq!(alerts(&ev), [AlertKind::NewDevice]);
+    }
+
+    #[test]
     fn trusted_device_never_alerts() {
         let mut e = DiscoveryEngine::new(MemoryRegistry::default());
-        let id = match &e.apply(&sweep(0, &[A])).unwrap()[0] {
-            Event::NewDevice(d) => d.id,
-            other => panic!("{other:?}"),
-        };
-        e.registry_mut().set_trusted(id, true).unwrap();
+        e.apply(&sweep(0, &[PC, A])).unwrap();
+        for id in e.registry().online_devices().unwrap() {
+            e.registry_mut().set_trusted(id, true).unwrap();
+        }
         for cycle in 1..10 {
-            e.apply(&sweep(cycle * 7_200_000, &[])).unwrap();
-            let ev = e.apply(&sweep(cycle * 7_200_000 + 60_000, &[A])).unwrap();
+            e.apply(&sweep(cycle * 7_200_000, &[PC])).unwrap();
+            let ev = e
+                .apply(&sweep(cycle * 7_200_000 + 60_000, &[PC, A]))
+                .unwrap();
             assert!(alerts(&ev).is_empty());
             assert!(matches!(ev[0], Event::DeviceSeen(_)));
         }
@@ -188,22 +265,33 @@ mod tests {
     #[test]
     fn untrusted_flapping_alerts_once_per_hour() {
         let mut e = DiscoveryEngine::new(MemoryRegistry::default());
-        e.apply(&sweep(0, &[A])).unwrap(); // new_device alert at t=0
+        e.apply(&sweep(0, &[PC, A])).unwrap(); // new_device alert at t=0
         let mut untrusted = 0;
         // Offline then online every 60 s for the rest of the hour.
         let mut t = 60_000;
         while t + 60_000 < 3_600_000 {
-            e.apply(&sweep(t, &[])).unwrap();
+            e.apply(&sweep(t, &[PC])).unwrap();
             t += 60_000;
-            untrusted += alerts(&e.apply(&sweep(t, &[A])).unwrap()).len();
+            untrusted += alerts(&e.apply(&sweep(t, &[PC, A])).unwrap()).len();
             t += 60_000;
         }
         assert_eq!(untrusted, 0, "new_device alert counts toward the hour");
-        e.apply(&sweep(3_600_000, &[])).unwrap();
-        let ev = e.apply(&sweep(3_660_000, &[A])).unwrap();
+        e.apply(&sweep(3_600_000, &[PC])).unwrap();
+        let ev = e.apply(&sweep(3_660_000, &[PC, A])).unwrap();
         assert_eq!(alerts(&ev), [AlertKind::UntrustedOnline]);
-        e.apply(&sweep(3_720_000, &[])).unwrap();
-        assert!(alerts(&e.apply(&sweep(3_780_000, &[A])).unwrap()).is_empty());
+        e.apply(&sweep(3_720_000, &[PC])).unwrap();
+        assert!(alerts(&e.apply(&sweep(3_780_000, &[PC, A])).unwrap()).is_empty());
+    }
+
+    #[test]
+    fn the_next_alert_comes_after_exactly_one_hour() {
+        for (back_at, alerted) in [(3_599_999, false), (3_600_000, true)] {
+            let mut e = DiscoveryEngine::new(MemoryRegistry::default());
+            e.apply(&sweep(0, &[PC, A])).unwrap();
+            e.apply(&sweep(60_000, &[PC])).unwrap();
+            let ev = e.apply(&sweep(back_at, &[PC, A])).unwrap();
+            assert_eq!(!alerts(&ev).is_empty(), alerted, "{back_at}");
+        }
     }
 
     #[test]
@@ -214,7 +302,7 @@ mod tests {
         // Helper restarts hours later: store marked everything offline.
         let id = e.registry_mut().online_devices().unwrap()[0];
         e.registry_mut().mark_offline(id, Timestamp(10)).unwrap();
-        e.start_baseline();
+        e.start_baseline(false);
         let h = 7 * 3_600_000;
         let partial = ScanReport {
             complete_sweep: false,

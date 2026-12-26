@@ -3,7 +3,8 @@
 
 import { useSyncExternalStore } from "react";
 
-export const THEMES = ["dark", "light"] as const;
+/** "system" follows the Windows app mode. */
+export const THEMES = ["dark", "light", "system"] as const;
 export const ACCENTS = ["sky", "violet", "emerald", "amber", "rose"] as const;
 
 export type Theme = (typeof THEMES)[number];
@@ -43,19 +44,32 @@ export function parsePrefs(raw: string | null): Prefs {
   };
 }
 
+/**
+ * The theme to show, given whether Windows uses the light app mode. A contrast
+ * theme paints the backgrounds itself, so it decides.
+ */
+export function resolveTheme(theme: Theme, windowsIsLight: boolean, contrastTheme = false): "dark" | "light" {
+  if (theme !== "system" && !contrastTheme) return theme;
+  return windowsIsLight ? "light" : "dark";
+}
+
 let prefs = DEFAULT_PREFS;
 const listeners = new Set<() => void>();
+const windowsIsLight = () => matchMedia("(prefers-color-scheme: light)");
+const contrastTheme = () => matchMedia("(forced-colors: active)");
 
 function apply() {
   const root = document.documentElement;
-  root.dataset.theme = prefs.theme;
+  root.dataset.theme = resolveTheme(prefs.theme, windowsIsLight().matches, contrastTheme().matches);
   root.dataset.accent = prefs.accent;
   root.dataset.effects = prefs.lowEffects ? "low" : "full";
+  for (const l of listeners) l();
 }
 
 /** Called once before the first render, so the theme never flashes. */
 export function loadPrefs() {
   prefs = parsePrefs(localStorage.getItem(KEY));
+  for (const media of [windowsIsLight(), contrastTheme()]) media.addEventListener("change", apply);
   apply();
 }
 
@@ -63,7 +77,6 @@ export function setPrefs(change: Partial<Prefs>) {
   prefs = { ...prefs, ...change };
   localStorage.setItem(KEY, JSON.stringify(prefs));
   apply();
-  for (const l of listeners) l();
 }
 
 function subscribe(cb: () => void): () => void {
@@ -73,4 +86,12 @@ function subscribe(cb: () => void): () => void {
 
 export function usePrefs(): Prefs {
   return useSyncExternalStore(subscribe, () => prefs);
+}
+
+/** Theme and accent on screen, for drawings that read colours once. */
+export function useColors(): string {
+  return useSyncExternalStore(subscribe, () => {
+    const { theme, accent } = document.documentElement.dataset;
+    return `${theme} ${accent}`;
+  });
 }

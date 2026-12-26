@@ -1,25 +1,27 @@
 import { useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { TriangleAlert } from "lucide-react";
-import { api, errorText } from "../api";
 import { useHelperState } from "../store";
+import type { FallbackReason } from "../types";
+import { RepairButton } from "./RepairButton";
+
+/** Why the window works without the background service. */
+export function fallbackText(reason: FallbackReason): string {
+  switch (reason.type) {
+    case "access_denied":
+      return "The background service is set up for another Windows user, so you see a live view only. Repair lets this account use it.";
+    case "version_mismatch":
+      return "The background service has another version than this window, so you see a live view only. Repair it, or install Lanhawk again.";
+    case "not_running":
+      return "The background service isn't running, so you see a live view only: no history and no changes.";
+    case "error":
+      return "This window can't reach the background service, so you see a live view only: no history and no changes.";
+  }
+}
 
 export function FallbackBanner() {
   const helper = useHelperState();
-  const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-
-  const repair = async () => {
-    setBusy(true);
-    try {
-      await api.repairHelper();
-      setError(null);
-    } catch (e) {
-      setError(errorText(e));
-    } finally {
-      setBusy(false);
-    }
-  };
 
   return (
     <AnimatePresence initial={false}>
@@ -34,19 +36,10 @@ export function FallbackBanner() {
           <div className="flex items-center gap-3 px-8 py-2.5 text-sm">
             <TriangleAlert className="size-4 shrink-0 text-warn" aria-hidden />
             <span className="flex-1">
-              {helper.data.reason.type === "access_denied"
-                ? "Background service is set up for another Windows user. Showing a live view only; Repair to use it from this account."
-                : "Background service isn't running. Showing a live view only; history and changes are paused."}
+              {fallbackText(helper.data.reason)}
               {error && <span className="ml-2 text-bad">{error}</span>}
             </span>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void repair()}
-              className="rounded-lg border border-warn/50 px-3 py-1 font-medium text-warn hover:bg-warn/10 disabled:opacity-50"
-            >
-              Repair
-            </button>
+            <RepairButton onError={setError} />
           </div>
         </motion.div>
       )}
