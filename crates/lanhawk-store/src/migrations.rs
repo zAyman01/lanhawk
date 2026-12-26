@@ -81,6 +81,39 @@ CREATE TABLE router_counters (
 );
 CREATE TABLE router_polls (router TEXT PRIMARY KEY, at INTEGER NOT NULL);
 "#,
+    // Alerts can be about the network instead of a device, which needs a
+    // nullable column, so the table is rebuilt. Types guessed so far get the
+    // weakest rank: a better source may correct them.
+    r#"
+CREATE TABLE alerts_5 (
+  id INTEGER PRIMARY KEY, ts INTEGER NOT NULL,
+  device INTEGER REFERENCES devices(id),
+  kind TEXT NOT NULL, value INTEGER, shown INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO alerts_5 (id, ts, device, kind, shown) SELECT id, ts, device, kind, shown FROM alerts;
+DROP TABLE alerts;
+ALTER TABLE alerts_5 RENAME TO alerts;
+CREATE INDEX alerts_device_ts ON alerts(device, ts);
+CREATE INDEX alerts_ts ON alerts(ts);
+ALTER TABLE devices ADD COLUMN type_rank INTEGER NOT NULL DEFAULT 0;
+UPDATE devices SET type_rank = 1 WHERE device_type <> 'unknown';
+CREATE TABLE outages (
+  id INTEGER PRIMARY KEY, start INTEGER NOT NULL, "end" INTEGER, scope TEXT NOT NULL
+);
+CREATE INDEX outages_start ON outages(start);
+CREATE TABLE meters (
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+  at INTEGER NOT NULL, rx INTEGER NOT NULL, tx INTEGER NOT NULL, uptime INTEGER
+);
+CREATE TABLE internet_hourly (
+  hour INTEGER NOT NULL, meter INTEGER NOT NULL REFERENCES meters(id),
+  bytes_in INTEGER NOT NULL, bytes_out INTEGER NOT NULL, PRIMARY KEY (hour, meter)
+);
+CREATE TABLE internet_daily (
+  day INTEGER NOT NULL, meter INTEGER NOT NULL REFERENCES meters(id),
+  bytes_in INTEGER NOT NULL, bytes_out INTEGER NOT NULL, PRIMARY KEY (day, meter)
+);
+"#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
@@ -140,13 +173,62 @@ mod tests {
             )
             .unwrap();
         let s = crate::Store::open(&path).unwrap();
-        assert_eq!(s.schema_version().unwrap(), 4);
+        assert_eq!(s.schema_version().unwrap() as usize, MIGRATIONS.len());
         let (apps, _) = s.usage_summary(lanhawk_core::Timestamp(0)).unwrap();
         assert_eq!((apps[0].bytes_in, apps[0].bytes_out), (5, 6));
         assert!(
             s.device_usage_summary(lanhawk_core::Timestamp(0))
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn migration_5_keeps_alerts_and_lets_guesses_improve() {
+        use lanhawk_core::{
+            AlertKind, DeviceId, DeviceType, Observation, ObservationSource, Timestamp, TypeGuess,
+            TypeSource,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v4.db");
+        open_at(&path, 4)
+            .execute_batch(
+                "INSERT INTO devices (id, mac, private_mac, device_type, first_seen, last_seen) \
+                 VALUES (7, '00:11:22:33:44:55', 0, 'camera', 1, 2); \
+                 INSERT INTO alerts (id, ts, device, kind, shown) VALUES (3, 5, 7, 'new_device', 1);",
+            )
+            .unwrap();
+        let mut s = crate::Store::open(&path).unwrap();
+        let alerts = s.alerts(Timestamp(0), Timestamp(10)).unwrap();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!((alerts[0].id, alerts[0].kind), (3, AlertKind::NewDevice));
+        assert_eq!(alerts[0].device, Some(DeviceId(7)));
+        assert!(alerts[0].shown);
+        let seen = Observation {
+            mac: "00:11:22:33:44:55".parse().unwrap(),
+            ip: "192.168.1.7".parse().unwrap(),
+            hostname: None,
+            vendor: None,
+            type_hint: TypeGuess::UNKNOWN,
+            source: ObservationSource::Arp,
+        };
+        let mut seen_as = |device_type, source| {
+            let guess = TypeGuess {
+                device_type,
+                source,
+            };
+            s.observe(&seen, guess, Timestamp(20))
+                .unwrap()
+                .device
+                .device_type
+        };
+        assert_eq!(
+            seen_as(DeviceType::Tv, TypeSource::Vendor),
+            DeviceType::Camera
+        );
+        assert_eq!(
+            seen_as(DeviceType::Pc, TypeSource::Hostname),
+            DeviceType::Pc
         );
     }
 }

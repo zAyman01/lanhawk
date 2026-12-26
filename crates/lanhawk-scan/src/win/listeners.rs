@@ -1,11 +1,11 @@
 //! Background listeners (mDNS, SSDP) and the NetBIOS name query.
 
+use crate::identity::{self, Identity};
 use crate::netbios::{NbstatInfo, build_nbstat_query, parse_nbstat};
 use crate::ssdp::{M_SEARCH, parse_ssdp};
-use crate::typeguess::mdns_hint;
-use lanhawk_core::{DeviceType, ObservationSource};
+use lanhawk_core::ObservationSource;
 use mdns_sd::{ServiceDaemon, ServiceEvent};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
@@ -24,8 +24,7 @@ const NBSTAT_TIMEOUT: Duration = Duration::from_millis(500);
 #[derive(Debug, Clone)]
 pub struct Hit {
     pub ip: IpAddr,
-    pub hostname: Option<String>,
-    pub hint: Option<DeviceType>,
+    pub identity: Identity,
     pub source: ObservationSource,
 }
 
@@ -45,20 +44,20 @@ pub fn spawn_mdns(tx: mpsc::Sender<Hit>) -> io::Result<(ServiceDaemon, JoinHandl
             }
             let Ok(rx) = d.browse(&ty) else { continue };
             let tx = tx.clone();
-            let hint = mdns_hint(&ty);
             tokio::spawn(async move {
                 while let Ok(ev) = rx.recv_async().await {
                     let ServiceEvent::ServiceResolved(svc) = ev else {
                         continue;
                     };
-                    let hostname = clean_host(&svc.host);
+                    let identity = identity::from_service(&ty, &svc.host, |key| {
+                        svc.txt_properties.get_property_val_str(key)
+                    });
                     for a in &svc.addresses {
                         let ip = a.to_ip_addr();
                         if ip.is_ipv4() {
                             let hit = Hit {
                                 ip,
-                                hostname: hostname.clone(),
-                                hint,
+                                identity: identity.clone(),
                                 source: ObservationSource::Mdns,
                             };
                             if tx.send(hit).await.is_err() {
@@ -73,12 +72,6 @@ pub fn spawn_mdns(tx: mpsc::Sender<Hit>) -> io::Result<(ServiceDaemon, JoinHandl
     Ok((daemon, task))
 }
 
-/// "Johns-iPhone.local." -> "Johns-iPhone".
-fn clean_host(host: &str) -> Option<String> {
-    let h = host.trim_end_matches('.').trim_end_matches(".local");
-    (!h.is_empty() && h.len() <= 253).then(|| h.to_owned())
-}
-
 /// Sends an SSDP search every few seconds and reports responders.
 pub fn spawn_ssdp(tx: mpsc::Sender<Hit>) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -87,12 +80,11 @@ pub fn spawn_ssdp(tx: mpsc::Sender<Hit>) -> JoinHandle<()> {
         loop {
             tick.tick().await;
             match ssdp_search().await {
-                Ok(ips) => {
-                    for ip in ips {
+                Ok(found) => {
+                    for (ip, identity) in found {
                         let hit = Hit {
                             ip,
-                            hostname: None,
-                            hint: None,
+                            identity,
                             source: ObservationSource::Ssdp,
                         };
                         if tx.send(hit).await.is_err() {
@@ -106,16 +98,19 @@ pub fn spawn_ssdp(tx: mpsc::Sender<Hit>) -> JoinHandle<()> {
     })
 }
 
-async fn ssdp_search() -> io::Result<HashSet<IpAddr>> {
+async fn ssdp_search() -> io::Result<HashMap<IpAddr, Identity>> {
     let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
     sock.send_to(M_SEARCH, SSDP_ADDR).await?;
-    let mut found = HashSet::new();
+    let mut found: HashMap<IpAddr, Identity> = HashMap::new();
     let mut buf = vec![0u8; 8 * 1024];
     let deadline = tokio::time::Instant::now() + SSDP_LISTEN;
     while let Ok(Ok((n, from))) = tokio::time::timeout_at(deadline, sock.recv_from(&mut buf)).await
     {
-        if parse_ssdp(&buf[..n]).is_some() {
-            found.insert(from.ip());
+        if let Some(info) = parse_ssdp(&buf[..n]) {
+            found
+                .entry(from.ip())
+                .or_default()
+                .learn(identity::from_ssdp(&info));
         }
     }
     Ok(found)

@@ -9,6 +9,8 @@ mod backend;
 mod commands;
 mod fallback;
 mod icon;
+mod instance;
+mod shell;
 mod tray;
 mod update;
 mod wifi;
@@ -22,6 +24,11 @@ fn main() {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .try_init();
+
+    let at_sign_in = std::env::args().any(|a| a == tray::MINIMIZED_ARG);
+    let Some(instance) = instance::claim(at_sign_in) else {
+        return;
+    };
 
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
@@ -40,14 +47,17 @@ fn main() {
                 window
                     .state::<std::sync::Arc<backend::AppBackend>>()
                     .set_live(false);
+                tray::save_memory(window.app_handle(), true);
             }
         })
-        .setup(|app| {
+        .setup(move |app| {
             tray::build(app.handle())?;
             tray::init_autostart(app.handle());
-            // The window starts hidden (tauri.conf.json); show it unless
-            // launched at sign-in.
-            if !std::env::args().any(|a| a == tray::MINIMIZED_ARG) {
+            instance.listen(app.handle().clone());
+            // The window starts hidden (tauri.conf.json).
+            if at_sign_in {
+                tray::save_memory(app.handle(), true);
+            } else {
                 tray::show_main(app.handle());
             }
             let backend = backend::AppBackend::new();
@@ -67,6 +77,11 @@ fn main() {
             commands::set_pinned,
             commands::set_trusted,
             commands::merge_devices,
+            commands::set_device_type,
+            commands::forget_device,
+            commands::wake_device,
+            commands::alerts,
+            commands::outages,
             commands::repair_helper,
             commands::set_live,
             commands::samples_range,
@@ -82,7 +97,11 @@ fn main() {
             commands::usage_series,
             commands::usage_app,
             commands::app_icon,
+            commands::internet_usage,
+            commands::data_plan,
+            commands::set_data_used,
             commands::router_status,
+            commands::open_router_page,
             commands::set_router_credentials,
             commands::clear_router_credentials,
             commands::generate_router_key,

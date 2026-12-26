@@ -14,6 +14,7 @@ fn mib() -> Mib {
     let counter64 = |n: u64| tlv(0x46, &n.to_be_bytes());
     BTreeMap::from([
         (SYS_DESCR.to_vec(), tlv(OCTETS, b"RouterOS RB750\r\nx")),
+        (SYS_UPTIME.to_vec(), tlv(0x43, &[0x01, 0x86, 0xa3])),
         (DEFAULT_ROUTE_IF.to_vec(), int(3)),
         (arp(2, [192, 168, 1, 9]), tlv(OCTETS, &LAN_MAC)),
         (arp(3, [203, 0, 113, 1]), tlv(OCTETS, &ISP_MAC)),
@@ -46,10 +47,19 @@ fn answer(mib: &Mib, p: &Pdu, max_rep: i64) -> Vec<u8> {
 }
 
 async fn agent_v2c(community: &'static str) -> SocketAddr {
+    let mib = mib();
+    agent(community, move |p| vec![answer(&mib, p, BULK)]).await
+}
+
+/// Sends what `reply` makes of each request, in that order.
+async fn agent(
+    community: &'static str,
+    reply: impl Fn(&Pdu) -> Vec<Vec<u8>> + Send + 'static,
+) -> SocketAddr {
     let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = s.local_addr().unwrap();
     tokio::spawn(async move {
-        let (mib, mut buf) = (mib(), vec![0; 2048]);
+        let mut buf = vec![0; 2048];
         loop {
             let Ok((n, from)) = s.recv_from(&mut buf).await else {
                 continue;
@@ -60,11 +70,24 @@ async fn agent_v2c(community: &'static str) -> SocketAddr {
                 continue;
             }
             let p = decode_pdu(&mut m).unwrap();
-            let reply = encode_v2c(community, &answer(&mib, &p, BULK));
-            s.send_to(&reply, from).await.unwrap();
+            for pdu in reply(&p) {
+                let raw = encode_v2c(community, &pdu);
+                s.send_to(&raw, from).await.unwrap();
+            }
         }
     });
     addr
+}
+
+fn response(request_id: i64, rows: &[(Oid, Vec<u8>)]) -> Vec<u8> {
+    let rows: Vec<_> = rows
+        .iter()
+        .map(|(o, v)| seq(&[oid(o), v.clone()]))
+        .collect();
+    tlv(
+        RESPONSE,
+        &[int(request_id), int(0), int(0), seq(&rows)].concat(),
+    )
 }
 
 fn report(stat: u32) -> Vec<u8> {
@@ -144,7 +167,8 @@ fn check(r: &RouterReading) {
         r.wan,
         Some(WanCounters {
             rx: 5_000_000_000,
-            tx: 7
+            tx: 7,
+            uptime_secs: Some(1000),
         })
     );
 }
@@ -162,6 +186,57 @@ async fn v2c_wrong_community_is_no_reply() {
     let addr = agent_v2c("secret").await;
     let mut a = Snmp::new(addr, None).unwrap();
     assert!(matches!(a.poll().await, Err(RouterError::Unreachable(_))));
+}
+
+#[tokio::test]
+async fn a_late_answer_to_another_request_is_ignored() {
+    let addr = agent("public", |p| {
+        let says = |id, text: &[u8]| response(id, &[(SYS_DESCR.to_vec(), tlv(OCTETS, text))]);
+        vec![says(p.request_id - 1, b"old"), says(p.request_id, b"new")]
+    })
+    .await;
+    assert_eq!(probe(addr).await.as_deref(), Some("new"));
+}
+
+#[tokio::test]
+async fn a_walk_ends_with_its_table() {
+    let first = [ARP_MAC, &[1]].concat();
+    let next_table = [&ARP_MAC[..ARP_MAC.len() - 1], &[3, 1]].concat();
+    let end_of_mib = vec![0x82, 0];
+    for (o, v) in [
+        (next_table, int(1)),
+        // A router that answers the same row for ever.
+        (first.clone(), int(1)),
+        ([ARP_MAC, &[2]].concat(), end_of_mib),
+    ] {
+        let rows = [(first.clone(), int(1)), (o, v)];
+        let addr = agent("public", move |p| vec![response(p.request_id, &rows)]).await;
+        let security = Security::Community(Secret("public".into()));
+        let mut c = Client::new(addr, security).await.unwrap();
+        let got = c.walk(ARP_MAC).await.unwrap();
+        assert_eq!(got, [(first.clone(), Value::Integer(1))]);
+    }
+}
+
+#[test]
+fn address_table_rows_become_clients() {
+    let odd = [0xda, 0, 0, 0, 0, 8];
+    let row = |ifx: u32, ip: [u32; 4], mac: [u8; 6]| {
+        let o = [ARP_MAC, &[ifx], &ip].concat();
+        (o, Value::Octets(mac.to_vec()))
+    };
+    let all = arp_clients(
+        vec![
+            row(2, [192, 168, 1, 9], LAN_MAC),
+            row(2, [192, 168, 1, 255], [0xff; 6]),
+            row(2, [192, 168, 1, 256], odd),
+            row(3, [203, 0, 113, 1], ISP_MAC),
+        ],
+        Some(3),
+    );
+    let got: Vec<_> = all.iter().map(|c| (c.mac, c.ip)).collect();
+    let nine = Ipv4Addr::new(192, 168, 1, 9);
+    assert_eq!(got, [(Mac(LAN_MAC), Some(nine)), (Mac(odd), None)]);
 }
 
 #[tokio::test]
@@ -188,6 +263,17 @@ fn unsigned_response_refused_in_v3() {
     let scoped = seq(&[tlv(OCTETS, ENGINE), tlv(OCTETS, &[]), pdu]);
     let raw = message(1, 0, &usm_params(ENGINE, 1, 1, "lanhawk", &[], &[]), scoped);
     assert!(u.decode(&raw).is_none());
+}
+
+#[test]
+fn an_engine_id_longer_than_the_standard_allows_is_refused() {
+    let from = |engine: &[u8]| {
+        let scoped = seq(&[tlv(OCTETS, engine), tlv(OCTETS, &[]), report(4)]);
+        let raw = message(1, 0, &usm_params(engine, 0, 0, "", &[], &[]), scoped);
+        user(SnmpAuth::Sha1, "authpass1").decode(&raw)
+    };
+    assert!(from(&[1; 32]).is_some());
+    assert!(from(&[1; 33]).is_none());
 }
 
 proptest! {

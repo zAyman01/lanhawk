@@ -1,8 +1,9 @@
-import { useId, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { errorText } from "../api";
 import { saveSettings, useSettings } from "../settings";
 import { useHelperState } from "../store";
 import type { Settings } from "../types";
+import { field } from "./Page";
 
 /** A label, an explanation, and one control. */
 export function SettingRow({
@@ -59,39 +60,32 @@ export function Switch({
       aria-checked={on}
       disabled={disabled}
       onClick={() => onChange(!on)}
-      className={`relative h-6 w-11 rounded-full transition-colors disabled:opacity-60 ${
-        on ? "bg-accent" : "bg-line"
+      className={`relative h-6 w-11 rounded-full border transition-colors disabled:opacity-60 ${
+        on ? "border-accent bg-accent" : "border-edge"
       }`}
     >
       <span
         aria-hidden
-        className={`absolute top-1 left-1 size-4 rounded-full bg-white transition-transform ${
-          on ? "translate-x-5" : ""
-        }`}
+        className={`absolute top-[3px] left-[3px] size-4 rounded-full transition ${on ? "translate-x-5 bg-bg" : "bg-muted"}`}
       />
     </button>
   );
 }
 
-/** Reads the helper's settings and saves one change at a time. */
+/** The helper's settings, and saving one of them. */
 function useSetting() {
   const settings = useSettings();
   const helper = useHelperState();
-  const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const save = async (change: Partial<Settings>) => {
-    if (!settings) return;
-    setBusy(true);
     try {
-      await saveSettings({ ...settings, ...change });
+      await saveSettings(change);
       setError(null);
     } catch (e) {
       setError(errorText(e));
-    } finally {
-      setBusy(false);
     }
   };
-  return { settings, save, error, disabled: !settings || busy || helper.type !== "connected" };
+  return { settings, save, error, disabled: !settings || helper.type !== "connected" };
 }
 
 type KeysOf<V> = { [K in keyof Settings]: Settings[K] extends V ? K : never }[keyof Settings];
@@ -140,7 +134,7 @@ export function SettingSelect<K extends keyof Settings>({
         disabled={disabled}
         value={settings ? options.findIndex(([v]) => v === settings[name]) : -1}
         onChange={(e) => void save({ [name]: options[Number(e.target.value)]![0] } as Partial<Settings>)}
-        className="rounded-lg border border-line bg-surface-2 px-2 py-1.5 text-sm disabled:opacity-60"
+        className={field}
       >
         {options.map(([, text], i) => (
           <option key={text} value={i}>
@@ -148,6 +142,67 @@ export function SettingSelect<K extends keyof Settings>({
           </option>
         ))}
       </select>
+    </SettingRow>
+  );
+}
+
+interface InputProps<K extends keyof Settings>
+  extends Omit<React.ComponentProps<"input">, "id" | "name" | "value" | "disabled"> {
+  name: K;
+  label: string;
+  hint?: string;
+  /** Text typed by the user to the setting; empty text is always null. */
+  parse: (text: string) => Settings[K];
+  unit?: string;
+}
+
+/** A setting to type in, saved on Enter or when the field loses the focus. */
+export function SettingInput<K extends "probe_host" | "data_limit_gb">({
+  name,
+  label,
+  hint,
+  parse,
+  unit,
+  className = "",
+  ...input
+}: InputProps<K>) {
+  const id = useId();
+  const { settings, save, error, disabled } = useSetting();
+  const saved = settings?.[name]?.toString() ?? "";
+  const [text, setText] = useState(saved);
+  const [invalid, setInvalid] = useState<string | null>(null);
+
+  useEffect(() => setText(saved), [saved]);
+
+  const commit = (el: HTMLInputElement) => {
+    const next = text.trim();
+    const ok = el.checkValidity();
+    setInvalid(ok ? null : el.validationMessage);
+    if (ok && next !== saved) void save({ [name]: next ? parse(next) : null } as Partial<Settings>);
+  };
+
+  return (
+    <SettingRow id={id} label={label} hint={hint} error={invalid ?? error}>
+      <span className="flex items-center gap-2 text-sm">
+        <input
+          {...input}
+          id={id}
+          value={text}
+          disabled={disabled}
+          aria-invalid={(invalid ?? error) ? true : undefined}
+          onChange={(e) => setText(e.target.value)}
+          onBlur={(e) => commit(e.currentTarget)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") commit(e.currentTarget);
+            if (e.key === "Escape") {
+              setText(saved);
+              setInvalid(null);
+            }
+          }}
+          className={`${field} ${className}`}
+        />
+        {unit}
+      </span>
     </SettingRow>
   );
 }

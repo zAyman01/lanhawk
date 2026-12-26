@@ -1,8 +1,9 @@
 //! Connection to the helper service, with a live in-memory fallback when it
 //! is unreachable. Pushes events to the UI as Tauri events.
 
-use crate::alerts::{self, DeviceCache, ToastLimiter};
+use crate::alerts::{self, Known, ToastLimiter};
 use crate::fallback::Fallback;
+use crate::tray;
 use lanhawk_core::{Event, Timestamp};
 use lanhawk_ipc::win::{ClientError, PIPE_NAME, PipeClient};
 use lanhawk_ipc::{Command, Reply, ServerMsg};
@@ -12,7 +13,6 @@ use lanhawk_metrics::win::{Prober, dns_round};
 use lanhawk_scan::ScanReport;
 use lanhawk_scan::win::Scanner;
 use serde::Serialize;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
@@ -65,11 +65,8 @@ type Partials = (Scanner, mpsc::Receiver<ScanReport>);
 pub struct AppBackend {
     state: Mutex<(HelperState, Link)>,
     fallback: Fallback,
-    devices: DeviceCache,
+    known: Known,
     toasts: Arc<Mutex<ToastLimiter>>,
-    /// Fallback memory starts empty, so its first full sweep would call every
-    /// device "new". That sweep is taken silently as the baseline.
-    fallback_baselined: AtomicBool,
     /// True while the UI shows live data (1 s probes, Wi-Fi panel).
     live: watch::Sender<bool>,
 }
@@ -79,9 +76,8 @@ impl AppBackend {
         Arc::new(AppBackend {
             state: Mutex::new((HelperState::Connecting, Link::Local)),
             fallback: Fallback::new(),
-            devices: DeviceCache::default(),
+            known: Known::default(),
             toasts: Arc::default(),
-            fallback_baselined: AtomicBool::new(false),
             live: watch::Sender::new(false),
         })
     }
@@ -94,8 +90,8 @@ impl AppBackend {
         self.toasts.clone()
     }
 
-    pub fn devices(&self) -> &DeviceCache {
-        &self.devices
+    pub fn known(&self) -> &Known {
+        &self.known
     }
 
     pub fn set_live(&self, on: bool) {
@@ -122,15 +118,30 @@ impl AppBackend {
             Link::Local => None,
         };
         match client {
-            Some(c) => c.request(cmd).await.map_err(|e| e.to_string()),
+            Some(c) => c.request(cmd).await.map_err(|e| sentence(&e.to_string())),
             None => self.fallback.handle(cmd),
         }
     }
 
     fn set(&self, app: &AppHandle, state: HelperState, link: Link) {
         *self.lock() = (state.clone(), link);
+        // The helper and the fallback number their devices each in its own way.
+        self.known.replace(vec![], &[]);
         let _ = app.emit(HELPER_STATE, &state);
         let _ = app.emit(RESYNC, ());
+        self.show_standing(app);
+    }
+
+    /// Passes an event on to the UI, the toasts and the tray.
+    async fn publish(&self, app: &AppHandle, e: &Event) {
+        let _ = app.emit(EVENT, e);
+        alerts::on_event(self, app, e).await;
+        self.show_standing(app);
+    }
+
+    fn show_standing(&self, app: &AppHandle) {
+        let (online, outage) = self.known.standing();
+        tray::set_tooltip(app, tray::tooltip(&self.helper_state(), online, outage));
     }
 
     /// Supervises the connection for the life of the app.
@@ -170,6 +181,7 @@ impl AppBackend {
             Link::Helper(client.clone()),
         );
         alerts::replay(self, app).await;
+        self.show_standing(app);
         let mut live = self.live_watch();
         live.mark_changed();
         let mut renew = interval_at(Instant::now() + LIVE_RENEW, LIVE_RENEW);
@@ -185,12 +197,11 @@ impl AppBackend {
                 }
                 _ = renew.tick() => if self.is_live() { send_live(&client, true).await },
                 msg = rx.recv() => match msg {
-                    Ok(ServerMsg::Event(e)) => {
-                        let _ = app.emit(EVENT, &e);
-                        alerts::on_event(self, app, &e).await;
-                    }
+                    Ok(ServerMsg::Event(e)) => self.publish(app, &e).await,
                     Ok(ServerMsg::Resync) | Err(broadcast::error::RecvError::Lagged(_)) => {
                         let _ = app.emit(RESYNC, ());
+                        alerts::learn(self).await;
+                        self.show_standing(app);
                     }
                     Ok(_) => {}
                     Err(broadcast::error::RecvError::Closed) => return,
@@ -221,6 +232,7 @@ impl AppBackend {
                 Err(e) => tracing::error!(error = %e, "fallback scanner failed to start"),
             }
         }
+        self.fallback.start();
         let (sc, mut partials) = match scanner.as_mut() {
             Some((sc, rx)) => {
                 // Reports queued while the helper was serving are stale.
@@ -307,13 +319,8 @@ impl AppBackend {
     }
 
     async fn emit_local(&self, app: &AppHandle, report: &ScanReport, sc: &Scanner) {
-        let baseline =
-            report.complete_sweep && !self.fallback_baselined.swap(true, Ordering::Relaxed);
         for e in self.fallback.apply(report, sc.gateways()) {
-            let _ = app.emit(EVENT, &e);
-            if !(baseline && matches!(e, Event::Alert(_))) {
-                alerts::on_event(self, app, &e).await;
-            }
+            self.publish(app, &e).await;
         }
     }
 }
@@ -332,11 +339,33 @@ async fn next_partial(rx: Option<&mut mpsc::Receiver<ScanReport>>) -> Option<Sca
     }
 }
 
+/// "the device is online" becomes "The device is online."
+fn sentence(text: &str) -> String {
+    let mut chars = text.chars();
+    let first = chars.next().into_iter().flat_map(char::to_uppercase);
+    let mut s: String = first.chain(chars).collect();
+    if !s.ends_with(['.', '!', '?']) {
+        s.push('.');
+    }
+    s
+}
+
 fn reason_of(e: ClientError) -> FallbackReason {
     match e {
         ClientError::NotRunning => FallbackReason::NotRunning,
         ClientError::VersionMismatch { .. } => FallbackReason::VersionMismatch,
         ClientError::Io(e) if e.raw_os_error() == Some(5) => FallbackReason::AccessDenied,
         other => FallbackReason::Error(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_become_sentences() {
+        assert_eq!(sentence("the device is online"), "The device is online.");
+        assert_eq!(sentence("Try again later."), "Try again later.");
     }
 }

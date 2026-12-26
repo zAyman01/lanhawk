@@ -1,15 +1,15 @@
 //! Real-time ETW session on `Microsoft-Windows-Kernel-Network`.
 
 use crate::UsageError;
-use crate::tally::{Tally, classify, is_loopback};
+use crate::tally::{Tally, classify, is_internet, is_loopback};
 use ferrisetw::EventRecord;
 use ferrisetw::parser::Parser;
 use ferrisetw::provider::Provider;
 use ferrisetw::schema_locator::SchemaLocator;
 use ferrisetw::trace::{TraceProperties, TraceTrait, UserTrace, stop_trace_by_name};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -17,6 +17,9 @@ pub const SESSION_NAME: &str = "Lanhawk-Usage";
 const KERNEL_NETWORK: &str = "7DD42A49-5329-4832-8DFD-43D979153A88";
 /// `KERNEL_NETWORK_KEYWORD_IPV4 | KERNEL_NETWORK_KEYWORD_IPV6`.
 const KEYWORDS: u64 = 0x10 | 0x20;
+
+/// This PC's addresses on its real networks; see `is_internet`.
+pub type OwnAddresses = Arc<RwLock<Vec<Ipv4Addr>>>;
 
 /// A running session; dropping it stops the session.
 pub struct Session {
@@ -56,6 +59,7 @@ impl Session {
     /// is stopped first.
     pub fn start(
         tally: Arc<Mutex<Tally>>,
+        own: OwnAddresses,
         first_sight: Sender<u32>,
     ) -> Result<Session, UsageError> {
         // Not running is the normal case; any real problem shows on start.
@@ -71,10 +75,16 @@ impl Session {
             if is_loopback(pkt.saddr, pkt.daddr) {
                 return;
             }
+            let internet = is_internet(
+                pkt.saddr,
+                pkt.daddr,
+                &own.read().unwrap_or_else(|p| p.into_inner()),
+            );
             let new = tally.lock().unwrap_or_else(|p| p.into_inner()).add(
                 pkt.pid,
                 dir,
                 u64::from(pkt.size),
+                internet,
             );
             if new {
                 // The resolver may be gone during shutdown; that is fine.

@@ -30,6 +30,7 @@ fn device(id: i64) -> Device {
         hostname: None,
         vendor: None,
         device_type: DeviceType::Unknown,
+        type_by_user: false,
         first_seen: Timestamp(0),
         last_seen: Timestamp(0),
         online: true,

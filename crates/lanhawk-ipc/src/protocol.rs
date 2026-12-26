@@ -1,14 +1,14 @@
 //! Messages exchanged on the pipe. Fixed, typed command set: no arbitrary execution.
 
 use lanhawk_core::{
-    Alert, AppId, Device, DeviceId, DeviceUsage, Event, RollupBucket, RouterCredentials,
-    RouterStatus, Sample, SampleRollup, Settings, SpeedTest, Timestamp, UsagePoint, UsageRange,
-    UsageSeries, UsageSummary,
+    Alert, AppId, DataPlan, Device, DeviceId, DeviceType, DeviceUsage, Event, InternetUsage,
+    Outage, RollupBucket, RouterCredentials, RouterStatus, Sample, SampleRollup, Settings,
+    SpeedTest, Timestamp, UsagePoint, UsageRange, UsageSeries, UsageSummary,
 };
 use serde::{Deserialize, Serialize};
 
 /// Bumped on any incompatible change. App and helper must match exactly.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
@@ -60,6 +60,29 @@ pub enum Command {
     MergeDevices {
         from: DeviceId,
         into: DeviceId,
+    },
+    /// `None` goes back to the automatic guess.
+    SetDeviceType {
+        id: DeviceId,
+        device_type: Option<DeviceType>,
+    },
+    /// Deletes a device and its history. Refused while it is online.
+    ForgetDevice {
+        id: DeviceId,
+    },
+    /// Sends a Wake-on-LAN packet for the device.
+    WakeDevice {
+        id: DeviceId,
+    },
+    /// Alerts raised in a period, newest first.
+    Alerts {
+        from: Timestamp,
+        to: Timestamp,
+    },
+    /// Outages that touch a period, newest first.
+    Outages {
+        from: Timestamp,
+        to: Timestamp,
     },
     UnshownAlerts,
     MarkAlertsShown {
@@ -120,6 +143,18 @@ pub enum Command {
         device: DeviceId,
         range: UsageRange,
     },
+    /// Internet traffic of the whole network, or of this PC when the router
+    /// does not count.
+    InternetUsage {
+        range: UsageRange,
+    },
+    /// Use of the data plan in the current cycle.
+    DataPlan,
+    /// What the provider counted in this cycle, in bytes. `None` drops the
+    /// correction.
+    SetDataUsed {
+        used: Option<u64>,
+    },
     /// Installs a downloaded installer after checking its signature.
     ApplyUpdate {
         path: String,
@@ -149,12 +184,15 @@ pub enum Reply {
     /// OpenSSH public key line.
     RouterKey(String),
     DeviceUsage(Vec<DeviceUsage>),
+    Outages(Vec<Outage>),
+    InternetUsage(InternetUsage),
+    DataPlan(Box<DataPlan>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum IpcError {
-    #[error("invalid request: {0}")]
+    #[error("{0}")]
     Invalid(String),
     #[error("not found")]
     NotFound,
@@ -320,6 +358,70 @@ mod tests {
         }));
         let len = serde_json::to_vec(&tick).unwrap().len();
         assert!(len < crate::MAX_FRAME as usize, "device tick {len}");
+    }
+
+    #[test]
+    fn history_replies_worst_case_fit_frame() {
+        use lanhawk_core::{
+            ALERTS_REPLY_MAX, AlertKind, DEVICES_REPLY_MAX, OUTAGES_REPLY_MAX, OutageScope,
+            PORT_FORWARD_TEXT_MAX, PORT_FORWARDS_MAX, PRESENCE_REPLY_MAX, PortForward,
+            PortProtocol,
+        };
+        let max = Timestamp(i64::MAX);
+        let alert = Alert {
+            id: i64::MAX,
+            ts: max,
+            device: Some(DeviceId(i64::MAX)),
+            kind: AlertKind::UntrustedOnline,
+            value: Some(i64::MAX),
+            shown: false,
+        };
+        let len = frame_len(Reply::Alerts(vec![alert; ALERTS_REPLY_MAX]));
+        assert!(len < crate::MAX_FRAME as usize, "alerts {len}");
+        let outage = Outage {
+            id: i64::MAX,
+            start: max,
+            end: Some(max),
+            scope: OutageScope::Internet,
+        };
+        let len = frame_len(Reply::Outages(vec![outage; OUTAGES_REPLY_MAX]));
+        assert!(len < crate::MAX_FRAME as usize, "outages {len}");
+        let forward = PortForward {
+            protocol: PortProtocol::Udp,
+            external: (u16::MAX, u16::MAX),
+            internal_port: u16::MAX,
+            internal_ip: Some("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff".parse().unwrap()),
+            description: "\u{1}".repeat(PORT_FORWARD_TEXT_MAX),
+            enabled: false,
+        };
+        let len = frame_len(Reply::RouterStatus(Box::new(RouterStatus {
+            port_forwards: Some(vec![forward; PORT_FORWARDS_MAX]),
+            ..RouterStatus::default()
+        })));
+        assert!(len < crate::MAX_FRAME as usize, "router {len}");
+        let len = frame_len(Reply::Presence(vec![(max, Some(max)); PRESENCE_REPLY_MAX]));
+        assert!(len < crate::MAX_FRAME as usize, "presence {len}");
+        // Names from the network and labels have at most 64 characters.
+        let name = Some("\u{1f985}".repeat(crate::validate::MAX_LABEL_CHARS));
+        let device = Device {
+            id: DeviceId(i64::MAX),
+            mac: "ff:ff:ff:ff:ff:ff".parse().unwrap(),
+            private_mac: false,
+            ip: Some("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff".parse().unwrap()),
+            hostname: name.clone(),
+            vendor: Some("v".repeat(100)),
+            device_type: DeviceType::Speaker,
+            type_by_user: false,
+            first_seen: max,
+            last_seen: max,
+            online: false,
+            label: name,
+            pinned: false,
+            trusted: false,
+            merged_into: None,
+        };
+        let len = frame_len(Reply::Devices(vec![device; DEVICES_REPLY_MAX]));
+        assert!(len < crate::MAX_FRAME as usize, "devices {len}");
     }
 
     #[test]

@@ -1,22 +1,24 @@
 //! Native WiFi (WLAN) API calls.
 
 use crate::{
-    WifiLink, WifiNetwork, WifiSnapshot, WifiStatus, channel_of, congestion, quality_to_dbm,
-    ssid_text, status_for_error,
+    WifiLink, WifiNetwork, WifiSnapshot, WifiStatus, best_channels, channel_of, congestion,
+    quality_to_dbm, security_of, ssid_text, status_for_error,
 };
 use std::collections::HashSet;
 use std::ffi::c_void;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::NetworkManagement::WiFi::{
     WLAN_BSS_ENTRY, WLAN_BSS_LIST, WLAN_CONNECTION_ATTRIBUTES, WLAN_INTERFACE_INFO,
-    WLAN_INTERFACE_INFO_LIST, WlanCloseHandle, WlanEnumInterfaces, WlanFreeMemory,
-    WlanGetNetworkBssList, WlanOpenHandle, WlanQueryInterface, WlanScan, dot11_BSS_type_any,
-    wlan_interface_state_connected, wlan_intf_opcode_current_connection,
+    WLAN_INTERFACE_INFO_LIST, WLAN_INTF_OPCODE, WlanCloseHandle, WlanEnumInterfaces,
+    WlanFreeMemory, WlanGetNetworkBssList, WlanOpenHandle, WlanQueryInterface, WlanScan,
+    dot11_BSS_type_any, wlan_interface_state_connected, wlan_intf_opcode_current_connection,
+    wlan_intf_opcode_rssi,
 };
 use windows::core::GUID;
 
 const CLIENT_VERSION: u32 = 2;
 const ERROR_SUCCESS: u32 = 0;
+const ERROR_INVALID_STATE: u32 = 5023;
 /// No WLAN interface: reported as "no Wi-Fi adapter".
 const ERROR_SERVICE_NOT_ACTIVE: u32 = 1062;
 /// Capability bit: the network requires encryption.
@@ -142,11 +144,11 @@ fn read(scan: bool) -> Result<WifiSnapshot, u32> {
     } else {
         None
     };
-    let congestion = congestion(&nearby);
     Ok(WifiSnapshot {
+        congestion: congestion(&nearby, link.as_ref()),
+        best: best_channels(&nearby, link.as_ref()),
         link,
         nearby,
-        congestion,
     })
 }
 
@@ -181,45 +183,67 @@ fn bss_list(client: &Client, guid: &GUID) -> Result<BssList, u32> {
     Ok(BssList(WlanMem(list)))
 }
 
+/// Reads one property of the interface. `None` when the driver returns less
+/// than a `T`.
+///
+/// # Safety
+/// `T` must be the plain C type that WlanQueryInterface documents for
+/// `opcode`.
+unsafe fn query<T: Copy>(
+    client: &Client,
+    guid: &GUID,
+    opcode: WLAN_INTF_OPCODE,
+) -> Result<Option<T>, u32> {
+    let mut size = 0u32;
+    let mut data: *mut c_void = std::ptr::null_mut();
+    // SAFETY: open handle, valid GUID, out-pointers to live locals.
+    let code =
+        unsafe { WlanQueryInterface(client.0, guid, opcode, None, &mut size, &mut data, None) };
+    let data = WlanMem(data as *mut T);
+    check(code)?;
+    if data.0.is_null() || (size as usize) < size_of::<T>() {
+        return Ok(None);
+    }
+    // SAFETY: non-null and at least one `T` long; the caller vouches for the
+    // type. The API does not promise its alignment.
+    Ok(Some(unsafe { data.0.read_unaligned() }))
+}
+
 fn current_link(
     client: &Client,
     guid: &GUID,
     nearby: &[WifiNetwork],
 ) -> Result<Option<WifiLink>, u32> {
-    let mut size = 0u32;
-    let mut data: *mut c_void = std::ptr::null_mut();
-    // SAFETY: open handle, valid GUID, out-pointers to live locals.
-    let code = unsafe {
-        WlanQueryInterface(
-            client.0,
-            guid,
-            wlan_intf_opcode_current_connection,
-            None,
-            &mut size,
-            &mut data,
-            None,
-        )
+    // SAFETY: this opcode returns a WLAN_CONNECTION_ATTRIBUTES.
+    let attrs = unsafe {
+        query::<WLAN_CONNECTION_ATTRIBUTES>(client, guid, wlan_intf_opcode_current_connection)
     };
-    let data = WlanMem(data as *mut WLAN_CONNECTION_ATTRIBUTES);
-    // ERROR_INVALID_STATE: disconnected between the enumeration and now.
-    if code == 5023 {
-        return Ok(None);
-    }
-    check(code)?;
-    if data.0.is_null() || (size as usize) < size_of::<WLAN_CONNECTION_ATTRIBUTES>() {
-        return Ok(None);
-    }
-    // SAFETY: non-null and at least one WLAN_CONNECTION_ATTRIBUTES long.
-    let attrs = unsafe { &*data.0 };
+    let attrs = match attrs {
+        Ok(Some(a)) => a,
+        // Disconnected between the enumeration and now.
+        Ok(None) | Err(ERROR_INVALID_STATE) => return Ok(None),
+        Err(code) => return Err(code),
+    };
     let a = &attrs.wlanAssociationAttributes;
+    let s = &attrs.wlanSecurityAttributes;
     let bssid = mac(&a.dot11Bssid);
     let bss = nearby.iter().find(|n| n.bssid == bssid);
+    // SAFETY: this opcode returns a LONG, in dBm.
+    let measured = unsafe { query::<i32>(client, guid, wlan_intf_opcode_rssi) };
+    let measured = measured
+        .ok()
+        .flatten()
+        .filter(|dbm| (-120..0).contains(dbm));
     Ok(Some(WifiLink {
         ssid: ssid_text(a.dot11Ssid.uSSIDLength, &a.dot11Ssid.ucSSID),
+        security: security_of(s.dot11AuthAlgorithm.0, s.dot11CipherAlgorithm.0),
         band: bss.map(|n| n.band),
         channel: bss.map(|n| n.channel),
         bssid,
-        signal_dbm: quality_to_dbm(a.wlanSignalQuality),
+        // Measured now, else at the last scan, else estimated.
+        signal_dbm: measured
+            .or(bss.map(|n| n.rssi_dbm))
+            .unwrap_or_else(|| quality_to_dbm(a.wlanSignalQuality)),
         signal_quality: a.wlanSignalQuality.min(100),
         rx_mbps: (a.ulRxRate > 0).then_some(a.ulRxRate / 1000),
         tx_mbps: (a.ulTxRate > 0).then_some(a.ulTxRate / 1000),

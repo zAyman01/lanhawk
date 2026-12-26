@@ -45,9 +45,11 @@ impl Prober {
     /// them.
     pub async fn ping_round(&mut self, t: &ProbeTargets, at: Timestamp) -> Vec<Sample> {
         let spawn = |addr: Option<Ipv4Addr>| {
-            tokio::task::spawn_blocking(move || {
+            let ping = tokio::task::spawn_blocking(move || {
                 addr.and_then(|a| icmp::ping(a, PING_TIMEOUT).ok().flatten())
-            })
+            });
+            // The system call can take longer, the round must not.
+            tokio::time::timeout(PING_TIMEOUT, ping)
         };
         let mut targets: Vec<(String, Option<Ipv4Addr>)> = Vec::new();
         if let Some(gw) = t.gateway {
@@ -72,7 +74,8 @@ impl Prober {
         }
         let mut out = Vec::with_capacity(targets.len());
         for ((name, _), ping) in targets.iter().zip(pings) {
-            let rtt = ping.await.ok().flatten().map(|d| d.as_secs_f64() * 1000.0);
+            let rtt = ping.await.ok().and_then(Result::ok).flatten();
+            let rtt = rtt.map(|d| d.as_secs_f64() * 1000.0);
             out.push(self.windows.ping_sample(name, at, rtt));
         }
         let names: Vec<&str> = targets.iter().map(|(n, _)| n.as_str()).collect();

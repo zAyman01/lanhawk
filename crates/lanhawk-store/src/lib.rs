@@ -63,6 +63,7 @@ impl Store {
         let mut store = Store { conn };
         migrations::migrate(&mut store.conn)?;
         store.close_dangling_presence()?;
+        store.close_dangling_outages()?;
         Ok(store)
     }
 
@@ -74,7 +75,9 @@ impl Store {
 }
 
 mod alerts;
+mod internet;
 mod mutations;
+mod outages;
 mod registry;
 mod rollups;
 mod router;

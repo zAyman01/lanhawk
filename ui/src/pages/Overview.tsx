@@ -1,27 +1,35 @@
 import { useMemo } from "react";
 import { ArrowDown, ArrowUp } from "lucide-react";
+import { useActivity } from "../activity";
+import { entries } from "../activityLog";
+import { ActivityList } from "../components/ActivityList";
 import { AppIcon } from "../components/AppIcon";
+import { PlanSummary } from "../components/DataPlan";
 import { HealthRing } from "../components/HealthRing";
+import { card, Page } from "../components/Page";
+import { SecurityShield } from "../components/SecurityShield";
 import { TweenNumber } from "../components/TweenNumber";
-import { bps, bytes, ms, pct } from "../format";
-import { bestInternet, health, sparkline } from "../health";
+import { useDataPlan } from "../dataPlan";
+import { bps, bytes, ms } from "../format";
+import { bestInternet, health, lossText, sparkline } from "../health";
 import { seriesKey, targetLabel, useSeries } from "../metrics";
-import type { Go } from "../pages";
-import { useDevices } from "../store";
+import type { Go, PageProps } from "../pages";
+import { verdict } from "../security";
+import { useSecurityChecks } from "../securityChecks";
+import { useDevices, useHelperState } from "../store";
 import { useThroughput } from "../throughput";
 import { useUsage } from "../usage";
 import { total } from "../usageMath";
 
-const TOP_APPS = 5;
+/** Rows that make the two lists about equally tall. */
+const APPS = 6;
+const ENTRIES = 4;
 
-const card = "rounded-card border border-line bg-surface p-5";
-
-export function Overview({ go }: { go: Go }) {
+export function Overview({ go }: PageProps) {
+  // Without the service there is no history to show.
+  const service = useHelperState().type !== "fallback";
   return (
-    <section aria-labelledby="page-title" className="flex flex-col gap-6">
-      <h1 id="page-title" className="text-2xl font-semibold tracking-tight">
-        Overview
-      </h1>
+    <Page title="Overview">
       <div className="grid gap-6 lg:grid-cols-2">
         <HealthCard />
         <div className="grid grid-cols-2 gap-6">
@@ -29,8 +37,40 @@ export function Overview({ go }: { go: Go }) {
           <DevicesCard onOpen={() => go("devices")} />
           <LatencyCard onOpen={() => go("metrics")} />
         </div>
+        {service && <PlanCard go={go} />}
+        <SecurityCard onOpen={() => go("security")} />
+        {service && <TopApps onOpen={() => go("usage", "app")} />}
+        {service && <Recent go={go} />}
       </div>
-      <TopApps onOpen={() => go("usage")} />
+    </Page>
+  );
+}
+
+/** A titled card with a link to the page behind it. */
+function Section({
+  id,
+  title,
+  link,
+  onOpen,
+  children,
+}: {
+  id: string;
+  title: string;
+  link: string;
+  onOpen: () => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <section aria-labelledby={id} className={`${card} min-w-0`}>
+      <div className="mb-3 flex items-center justify-between gap-4">
+        <h2 id={id} className="text-lg font-semibold">
+          {title}
+        </h2>
+        <button type="button" onClick={onOpen} className="py-0.5 text-sm whitespace-nowrap text-accent hover:underline">
+          {link}
+        </button>
+      </div>
+      {children}
     </section>
   );
 }
@@ -53,7 +93,7 @@ function HealthCard() {
           <dt className="text-muted">Jitter</dt>
           <dd className="tabular-nums">{ms(net?.jitter_ms ?? null)}</dd>
           <dt className="text-muted">Packet loss</dt>
-          <dd className="tabular-nums">{pct(net?.loss ?? null)}</dd>
+          <dd className="tabular-nums">{lossText(series, net)}</dd>
         </dl>
       </div>
     </div>
@@ -70,12 +110,12 @@ function ThroughputCard() {
       </h2>
       <div className="mt-2 flex flex-wrap gap-x-8 gap-y-2 text-2xl font-semibold tabular-nums">
         <span className="flex items-center gap-2">
-          <ArrowDown className="size-5 text-accent" aria-hidden />
+          <ArrowDown className="size-5 text-chart-1" aria-hidden />
           <span className="sr-only">Download</span>
           <TweenNumber value={t.down_bps} format={rate} />
         </span>
         <span className="flex items-center gap-2">
-          <ArrowUp className="size-5 text-good" aria-hidden />
+          <ArrowUp className="size-5 text-chart-2" aria-hidden />
           <span className="sr-only">Upload</span>
           <TweenNumber value={t.up_bps} format={rate} />
         </span>
@@ -130,32 +170,58 @@ function LatencyCard({ onOpen }: { onOpen: () => void }) {
   );
 }
 
+function PlanCard({ go }: { go: Go }) {
+  const plan = useDataPlan();
+  return (
+    <Section
+      id="overview-plan"
+      title="Data plan"
+      link={plan?.limit === null ? "Set a limit" : "Details"}
+      onOpen={() => (plan?.limit === null ? go("settings", "data") : go("usage"))}
+    >
+      {plan ? <PlanSummary plan={plan} /> : <div className="h-20 animate-pulse rounded bg-surface-2" />}
+    </Section>
+  );
+}
+
+function SecurityCard({ onOpen }: { onOpen: () => void }) {
+  const checks = useSecurityChecks();
+  const open = checks.filter((c) => c.level === "bad" || c.level === "warn");
+  return (
+    <Section id="overview-security" title="Security" link="All checks" onOpen={onOpen}>
+      <div className="flex items-start gap-4">
+        <SecurityShield checks={checks} className="size-8" />
+        <div className="min-w-0 text-sm">
+          <p className="font-medium">{verdict(checks)}</p>
+          <ul className="mt-1.5 space-y-1 text-muted">
+            {open.slice(0, 3).map((c) => (
+              <li key={c.id} className="truncate">
+                {c.title}
+              </li>
+            ))}
+          </ul>
+        </div>
+      </div>
+    </Section>
+  );
+}
+
 function TopApps({ onOpen }: { onOpen: () => void }) {
   const { data, error } = useUsage("today");
-  const apps = data?.summary.apps.slice(0, TOP_APPS) ?? [];
+  const apps = data?.summary.apps.slice(0, APPS) ?? [];
   const max = apps[0] ? total(apps[0]) : 0;
   return (
-    <section aria-labelledby="top-apps" className={card}>
-      <div className="flex items-center justify-between">
-        <h2 id="top-apps" className="text-lg font-semibold">
-          Top apps today
-        </h2>
-        <button type="button" onClick={onOpen} className="text-sm text-accent hover:underline">
-          All usage
-        </button>
-      </div>
+    <Section id="overview-apps" title="Top apps today" link="All apps" onOpen={onOpen}>
       {error ? (
-        <p className="mt-3 text-sm text-bad">{error}</p>
+        <p className="text-sm text-bad">{error}</p>
       ) : apps.length === 0 ? (
-        <p className="mt-3 text-sm text-muted">
-          {data ? "No network activity recorded today." : "Loading…"}
-        </p>
+        <p className="text-sm text-muted">{data ? "No network activity recorded today." : "Loading…"}</p>
       ) : (
-        <ol className="mt-3 flex flex-col gap-3 text-sm">
+        <ol className="flex flex-col gap-3 text-sm">
           {apps.map((a) => (
             <li key={a.app_id} className="flex items-center gap-3">
               <AppIcon path={a.path} />
-              <span className="w-48 truncate">{a.name}</span>
+              <span className="w-36 truncate">{a.name}</span>
               <span className="h-1.5 flex-1 rounded-full bg-surface-2" aria-hidden>
                 <span
                   className="block h-full rounded-full bg-accent transition-[width]"
@@ -167,6 +233,22 @@ function TopApps({ onOpen }: { onOpen: () => void }) {
           ))}
         </ol>
       )}
-    </section>
+    </Section>
+  );
+}
+
+function Recent({ go }: { go: Go }) {
+  const activity = useActivity();
+  const latest = useMemo(() => (activity ? entries(activity, "all", 0).slice(0, ENTRIES) : null), [activity]);
+  return (
+    <Section id="overview-activity" title="Recent activity" link="All activity" onOpen={() => go("activity")}>
+      {!latest ? (
+        <p className="text-sm text-muted">Loading…</p>
+      ) : latest.length === 0 ? (
+        <p className="text-sm text-muted">Nothing yet. New devices and outages show up here.</p>
+      ) : (
+        <ActivityList entries={latest} go={go} time="ago" />
+      )}
+    </Section>
   );
 }

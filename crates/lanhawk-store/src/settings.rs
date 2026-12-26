@@ -3,28 +3,36 @@
 use crate::{Store, StoreError};
 use lanhawk_core::Settings;
 use rusqlite::OptionalExtension;
+use serde::{Serialize, de::DeserializeOwned};
 
 const KEY: &str = "settings";
 
 impl Store {
     /// Stored settings; defaults when missing or unreadable.
     pub fn settings(&self) -> Result<Settings, StoreError> {
-        let raw: Option<String> = self
-            .conn
-            .query_row("SELECT value FROM settings WHERE key = ?1", [KEY], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        Ok(raw
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default())
+        Ok(self.saved(KEY)?.unwrap_or_default())
     }
 
     pub fn set_settings(&mut self, s: &Settings) -> Result<(), StoreError> {
-        let json = serde_json::to_string(s).expect("Settings always serializes");
+        self.save(KEY, s)
+    }
+
+    /// A value kept in the settings table; `None` when missing or unreadable.
+    pub(crate) fn saved<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>, StoreError> {
+        let raw: Option<String> = self
+            .conn
+            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
+    }
+
+    pub(crate) fn save<T: Serialize>(&mut self, key: &str, value: &T) -> Result<(), StoreError> {
+        let json = serde_json::to_string(value).expect("plain data always serializes");
         self.conn.execute(
             "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
-            (KEY, json),
+            (key, json),
         )?;
         Ok(())
     }

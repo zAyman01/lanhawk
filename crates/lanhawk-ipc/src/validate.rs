@@ -2,14 +2,17 @@
 
 use crate::{Command, IpcError};
 use lanhawk_core::{
-    HOURLY_KEEP_DAYS, PROBE_HOST_MAX, RAW_KEEP_DAYS, ROUTER_SECRET_MAX, ROUTER_USERNAME_MAX,
-    RollupBucket, RouterCredentials, SCAN_INTERVALS, SNMP_PASSWORD_MIN, SPEEDTEST_INTERVALS,
-    Secret, Settings, Timestamp,
+    DATA_LIMIT_GB_MAX, DeviceType, HOURLY_KEEP_DAYS, PROBE_HOST_MAX, RAW_KEEP_DAYS,
+    ROUTER_SECRET_MAX, ROUTER_USERNAME_MAX, RollupBucket, RouterCredentials, SCAN_INTERVALS,
+    SNMP_PASSWORD_MIN, SPEEDTEST_INTERVALS, Secret, Settings, Timestamp,
 };
 
 pub const MAX_LABEL_CHARS: usize = 64;
 const DAY_MS: i64 = 86_400_000;
 const MAX_PRESENCE_RANGE_MS: i64 = 400 * DAY_MS;
+const MAX_ACTIVITY_RANGE_MS: i64 = 400 * DAY_MS;
+/// Ten times the largest plan: use can go over it.
+const MAX_DATA_USED: u64 = DATA_LIMIT_GB_MAX as u64 * 10_000_000_000;
 const MAX_ALERT_IDS: usize = 1000;
 /// Range caps that keep history replies inside one frame.
 const MAX_SAMPLES_RANGE_MS: i64 = 600_000;
@@ -69,14 +72,30 @@ fn validate_settings(s: Settings) -> Result<Settings, IpcError> {
             return Err(invalid(msg));
         }
     }
+    if !s
+        .data_limit_gb
+        .is_none_or(|gb| (1..=DATA_LIMIT_GB_MAX).contains(&gb))
+    {
+        return Err(invalid("the data plan must be 1 to 100000 GB"));
+    }
+    if !(1..=31).contains(&s.data_cycle_day) {
+        return Err(invalid("the renewal day must be 1 to 31"));
+    }
     Ok(Settings { probe_host, ..s })
 }
 
 fn username(raw: String) -> Result<String, IpcError> {
+    match optional_username(raw)? {
+        name if name.is_empty() => Err(invalid("enter the router's user name")),
+        name => Ok(name),
+    }
+}
+
+fn optional_username(raw: String) -> Result<String, IpcError> {
     let name = raw.trim();
-    if name.is_empty() || name.len() > ROUTER_USERNAME_MAX || name.chars().any(char::is_control) {
+    if name.len() > ROUTER_USERNAME_MAX || name.chars().any(char::is_control) {
         return Err(invalid(
-            "enter the router's user name (up to 64 characters)",
+            "the user name is longer than 64 characters or has control characters",
         ));
     }
     Ok(name.to_owned())
@@ -88,9 +107,28 @@ fn secret_ok(s: &Secret, min: usize) -> bool {
 }
 
 fn validate_credentials(c: RouterCredentials) -> Result<RouterCredentials, IpcError> {
-    use RouterCredentials::{SnmpCommunity, SnmpUser, SshKey, SshPassword};
+    use RouterCredentials::{
+        Fritzbox, Mikrotik, SnmpCommunity, SnmpUser, SshKey, SshPassword, Zte,
+    };
+    // OpenWrt and RouterOS ship without a password, so those may be empty.
+    let password_ok = |p: &Secret| {
+        if secret_ok(p, 0) {
+            Ok(())
+        } else {
+            Err(invalid(
+                "the password is too long or has control characters",
+            ))
+        }
+    };
+    let password_set = |p: &Secret| {
+        if p.0.is_empty() {
+            Err(invalid("enter the router's password"))
+        } else {
+            password_ok(p)
+        }
+    };
     Ok(match c {
-        SshPassword { port: 0, .. } | SshKey { port: 0, .. } => {
+        SshPassword { port: 0, .. } | SshKey { port: 0, .. } | Mikrotik { port: 0, .. } => {
             return Err(invalid("port must be 1 to 65535"));
         }
         SshPassword {
@@ -98,16 +136,46 @@ fn validate_credentials(c: RouterCredentials) -> Result<RouterCredentials, IpcEr
             password,
             port,
         } => {
-            // A fresh OpenWrt has no root password.
-            if !secret_ok(&password, 0) {
-                return Err(invalid(
-                    "the password is too long or has control characters",
-                ));
-            }
+            password_ok(&password)?;
             SshPassword {
                 username: username(u)?,
                 password,
                 port,
+            }
+        }
+        Mikrotik {
+            username: u,
+            password,
+            port,
+            tls,
+        } => {
+            password_ok(&password)?;
+            Mikrotik {
+                username: username(u)?,
+                password,
+                port,
+                tls,
+            }
+        }
+        Fritzbox {
+            username: u,
+            password,
+        } => {
+            password_set(&password)?;
+            // A box can be set up to ask for a password only.
+            Fritzbox {
+                username: optional_username(u)?,
+                password,
+            }
+        }
+        Zte {
+            username: u,
+            password,
+        } => {
+            password_set(&password)?;
+            Zte {
+                username: username(u)?,
+                password,
             }
         }
         SshKey { username: u, port } => SshKey {
@@ -162,6 +230,21 @@ pub fn validate(cmd: Command) -> Result<Command, IpcError> {
             if to < from || to.0.saturating_sub(from.0) > MAX_PRESENCE_RANGE_MS =>
         {
             Err(invalid("bad time range"))
+        }
+        Command::SetDeviceType {
+            id,
+            device_type: Some(DeviceType::Unknown),
+        } => Ok(Command::SetDeviceType {
+            id,
+            device_type: None,
+        }),
+        Command::Alerts { from, to } | Command::Outages { from, to }
+            if !range_ok(from, to, MAX_ACTIVITY_RANGE_MS) =>
+        {
+            Err(invalid("bad time range"))
+        }
+        Command::SetDataUsed { used: Some(n) } if n > MAX_DATA_USED => {
+            Err(invalid("that is more data than Lanhawk can count"))
         }
         Command::MarkAlertsShown { ids } if ids.len() > MAX_ALERT_IDS => {
             Err(invalid("too many alert ids"))
@@ -351,6 +434,84 @@ mod tests {
     }
 
     #[test]
+    fn data_plan_rules() {
+        let ok = |gb: Option<u32>, day: u8| {
+            validate(Command::SetSettings(Settings {
+                data_limit_gb: gb,
+                data_cycle_day: day,
+                ..Settings::default()
+            }))
+            .is_ok()
+        };
+        assert!(ok(None, 1) && ok(Some(1), 31) && ok(Some(100_000), 15));
+        assert!(!ok(Some(0), 1) && !ok(Some(100_001), 1));
+        assert!(!ok(Some(10), 0) && !ok(Some(10), 32));
+        let used = |n| validate(Command::SetDataUsed { used: n }).is_ok();
+        assert!(used(None) && used(Some(0)) && used(Some(MAX_DATA_USED)));
+        assert!(!used(Some(MAX_DATA_USED + 1)));
+    }
+
+    #[test]
+    fn activity_range_rules() {
+        for days in [(5, 1), (0, 401)] {
+            let (from, to) = (Timestamp(days.0 * DAY_MS), Timestamp(days.1 * DAY_MS));
+            assert!(validate(Command::Alerts { from, to }).is_err());
+            assert!(validate(Command::Outages { from, to }).is_err());
+        }
+        let (from, to) = (Timestamp(0), Timestamp(400 * DAY_MS));
+        assert!(validate(Command::Alerts { from, to }).is_ok());
+        assert!(validate(Command::Outages { from, to }).is_ok());
+    }
+
+    #[test]
+    fn unknown_type_means_automatic() {
+        let set = |device_type| {
+            validate(Command::SetDeviceType {
+                id: DeviceId(1),
+                device_type,
+            })
+        };
+        assert_eq!(set(Some(DeviceType::Unknown)), set(None));
+        assert_ne!(set(Some(DeviceType::Tv)), set(None));
+    }
+
+    #[test]
+    fn web_and_api_logins_rules() {
+        let set = |c| validate(Command::SetRouterCredentials(c)).is_ok();
+        let pass = |p: &str| Secret(p.into());
+        let mikrotik = |port, p: &str| {
+            set(RouterCredentials::Mikrotik {
+                username: "admin".into(),
+                password: pass(p),
+                port,
+                tls: false,
+            })
+        };
+        // RouterOS ships with an empty admin password.
+        assert!(mikrotik(8728, ""));
+        assert!(!mikrotik(0, "x"));
+        for (user, p, zte, fritzbox) in [
+            ("admin", "x", true, true),
+            ("admin", "", false, false),
+            // Only a FRITZ!Box can ask for a password alone.
+            (" ", "x", false, true),
+        ] {
+            let (username, password) = (user.to_owned(), pass(p));
+            assert_eq!(
+                set(RouterCredentials::Zte {
+                    username: username.clone(),
+                    password: password.clone(),
+                }),
+                zte
+            );
+            assert_eq!(
+                set(RouterCredentials::Fritzbox { username, password }),
+                fritzbox
+            );
+        }
+    }
+
+    #[test]
     fn router_credentials_rules() {
         use lanhawk_core::SnmpAuth;
         let set = |c| validate(Command::SetRouterCredentials(c));
@@ -373,10 +534,13 @@ mod tests {
             ))
         );
         assert!(ssh("root", "", 22).is_ok());
+        let name = "n".repeat(65);
+        assert!(ssh(&name[1..], "p", 22).is_ok());
         let long = "x".repeat(257);
         for (user, pass, port) in [
             ("", "p", 22),
             ("a\nb", "p", 22),
+            (name.as_str(), "p", 22),
             ("root", "p", 0),
             ("root", long.as_str(), 22),
             ("root", "a\0b", 22),
@@ -400,6 +564,18 @@ mod tests {
         assert!(v3("12345678", None).is_ok());
         assert!(v3("1234567", None).is_err());
         assert!(v3("12345678", Some("short")).is_err());
+    }
+
+    #[test]
+    fn update_text_limits() {
+        for (path, signature, ok) in [(1024, 4096, true), (1025, 4096, false), (1024, 4097, false)]
+        {
+            let update = Command::ApplyUpdate {
+                path: "p".repeat(path),
+                signature: "s".repeat(signature),
+            };
+            assert_eq!(validate(update).is_ok(), ok, "{path} {signature}");
+        }
     }
 
     #[test]

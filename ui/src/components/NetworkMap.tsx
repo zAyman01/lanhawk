@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useRef } from "react";
 import { AnimatePresence, motion, useReducedMotionConfig } from "framer-motion";
 import { Router } from "lucide-react";
-import { MAP_MAX, layout, type Place } from "../mapLayout";
+import { MAP_MAX, REST_MS, layout, pulse, type Place } from "../mapLayout";
 import { duration, ease } from "../motion";
+import { useColors } from "../prefs";
 import { useRouter } from "../router";
-import { displayName } from "../store";
+import { deviceAt, displayName } from "../devices";
 import type { Device } from "../types";
 import { cssVar } from "./Chart";
 import { DeviceIcon } from "./DeviceIcon";
@@ -13,8 +14,11 @@ const HEIGHT = 520;
 /** Room for a node and its name at the edge. */
 const PAD_X = 56;
 const PAD_Y = 40;
-/** The links move slowly; 30 fps looks the same and costs half. */
-const FRAME_MS = 1000 / 30;
+/**
+ * Pause before the next frame is asked for. The links move slowly: about 30
+ * frames a second look the same, and a fast screen is not woken for each of its own.
+ */
+const PAUSE_MS = 26;
 const PULSE_MS = 3200;
 
 /**
@@ -24,15 +28,18 @@ const PULSE_MS = 3200;
 export function NetworkMap({
   devices,
   selectedId,
+  empty,
   onOpen,
 }: {
   devices: Device[];
   selectedId: number | null;
+  /** Shown when there is no online device to draw. */
+  empty: React.ReactNode;
   onOpen: (id: number) => void;
 }) {
   const router = useRouter();
-  const gateway = router?.gateway ?? null;
-  const hub = devices.find((d) => d.ip !== null && d.ip === gateway) ?? devices.find((d) => d.online && d.device_type === "router");
+  const hub =
+    deviceAt(devices, router?.gateway ?? null) ?? devices.find((d) => d.online && d.device_type === "router");
   // Sorted by id: a device keeps its place while others come and go after it.
   const online = useMemo(
     () => devices.filter((d) => d.online && d.id !== hub?.id).sort((a, b) => a.id - b.id),
@@ -92,7 +99,7 @@ export function NetworkMap({
         </ul>
       </div>
       {online.length === 0 && (
-        <p className="absolute inset-x-0 bottom-6 text-center text-sm text-muted">Looking for devices…</p>
+        <div className="absolute inset-x-0 bottom-6 flex flex-col items-center gap-2 text-sm text-muted">{empty}</div>
       )}
       {more > 0 && (
         <p className="absolute right-4 bottom-3 text-sm text-muted">{more} more in the list</p>
@@ -129,10 +136,14 @@ function Node({
   );
 }
 
-/** Lines from the router to each device, with a dot travelling along each. */
+/**
+ * Lines from the router to each device, with a dot travelling along each. A
+ * window that is only left open does not keep the graphics card busy.
+ */
 function Links({ places }: { places: Place[] }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const reduce = useReducedMotionConfig();
+  const colors = useColors();
 
   useEffect(() => {
     const el = canvas.current;
@@ -141,7 +152,10 @@ function Links({ places }: { places: Place[] }) {
     const line = cssVar("--border");
     const accent = cssVar("--accent");
     let frame = 0;
-    let drawn = -Infinity;
+    let pause = 0;
+    let since = 0;
+    let used = 0;
+    let resting = true;
 
     const draw = (t: number) => {
       const { clientWidth: w, clientHeight: h } = el;
@@ -162,11 +176,12 @@ function Links({ places }: { places: Place[] }) {
         ctx.lineTo(cx + p.x * rx, cy + p.y * ry);
       }
       ctx.stroke();
-      if (reduce) return;
+      const strength = resting ? 0 : pulse(t, since, used);
+      if (strength === 0) return;
       ctx.fillStyle = accent;
       places.forEach((p, i) => {
         const k = (t / PULSE_MS + i * 0.37) % 1;
-        ctx.globalAlpha = Math.sin(k * Math.PI) * 0.9;
+        ctx.globalAlpha = Math.sin(k * Math.PI) * 0.9 * strength;
         ctx.beginPath();
         ctx.arc(cx + p.x * rx * k, cy + p.y * ry * k, 2, 0, 2 * Math.PI);
         ctx.fill();
@@ -176,19 +191,32 @@ function Links({ places }: { places: Place[] }) {
 
     // The browser pauses animation frames while the window is hidden.
     const loop = (t: number) => {
-      frame = requestAnimationFrame(loop);
-      if (t - drawn < FRAME_MS - 1) return;
-      drawn = t;
       draw(t);
+      resting = t - used >= REST_MS;
+      if (!resting) pause = window.setTimeout(() => (frame = requestAnimationFrame(loop)), PAUSE_MS);
+    };
+    const use = () => {
+      used = performance.now();
+      if (!resting) return;
+      resting = false;
+      since = used;
+      frame = requestAnimationFrame(loop);
     };
     const resize = new ResizeObserver(() => draw(performance.now()));
     resize.observe(el);
-    if (!reduce && places.length > 0) frame = requestAnimationFrame(loop);
+    const uses = ["pointermove", "keydown"] as const;
+    if (!reduce && places.length > 0) {
+      // The page was opened just now, or a device came or went.
+      use();
+      for (const e of uses) window.addEventListener(e, use);
+    }
     return () => {
+      for (const e of uses) window.removeEventListener(e, use);
+      clearTimeout(pause);
       cancelAnimationFrame(frame);
       resize.disconnect();
     };
-  }, [places, reduce]);
+  }, [places, reduce, colors]);
 
   return <canvas ref={canvas} className="absolute inset-0 size-full" aria-hidden />;
 }

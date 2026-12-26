@@ -1,7 +1,9 @@
 //! The helper's main loop: store, discovery, IPC server.
 
-use crate::handlers::{Handlers, SharedEngine};
+use crate::engine::{SharedEngine, with_engine};
+use crate::handlers::Handlers;
 use crate::metrics::{self, LiveLease};
+use crate::plan;
 use crate::router::{self, Lan, RouterControl, Watcher};
 use crate::speed::{self, SpeedControl};
 use crate::update::Updater;
@@ -24,8 +26,8 @@ use tokio::time::Instant;
 /// How often to check whether a sweep is due; the interval itself is a setting.
 const SCAN_CHECK: Duration = Duration::from_secs(5);
 const EVENT_BUFFER: usize = 1024;
-/// How long shutdown waits for the final usage flush.
-const USAGE_FLUSH_GRACE: Duration = Duration::from_secs(5);
+/// How long shutdown waits for a task that still has something to do.
+const STOP_GRACE: Duration = Duration::from_secs(5);
 
 /// `updater` is `None` outside the installed service.
 pub async fn run(
@@ -40,10 +42,11 @@ pub async fn run(
     tracing::info!(db = %db.display(), "store open");
 
     let settings = Arc::new(RwLock::new(store.settings().map_err(io::Error::other)?));
+    let first_start = store.list_devices().map_err(io::Error::other)?.is_empty();
     let (events, _) = broadcast::channel(EVENT_BUFFER);
     let engine: SharedEngine = Arc::new(Mutex::new({
         let mut engine = DiscoveryEngine::new(store);
-        engine.start_baseline();
+        engine.start_baseline(first_start);
         engine
     }));
     let lease = Arc::new(LiveLease::default());
@@ -91,16 +94,21 @@ pub async fn run(
             ProbeTargets::from_network(&scanner.gateways(), &scanner.dns_servers(), custom)
         }
     };
-    let mut usage_task = tokio::spawn(usage::run(
+    let usage_task = tokio::spawn(usage::run(
         engine.clone(),
         events.clone(),
         usage_state,
         shutdown.clone(),
     ));
-    let router_gateways = {
+    let find_router = {
         let scanner = scanner.clone();
-        move || scanner.gateways()
+        move |last| router::find_gateway(scanner.gateways(), last)
     };
+    let router_task = tokio::spawn(router::run(
+        Watcher::new(router, Lan, engine.clone(), settings.clone()),
+        find_router,
+        shutdown.clone(),
+    ));
     let mut background = vec![
         tokio::spawn(metrics::run(
             engine.clone(),
@@ -109,9 +117,10 @@ pub async fn run(
             targets,
             shutdown.clone(),
         )),
-        tokio::spawn(router::run(
-            Watcher::new(router, Lan, engine.clone(), settings.clone()),
-            router_gateways,
+        tokio::spawn(plan::run(
+            engine.clone(),
+            events.clone(),
+            settings.clone(),
             shutdown.clone(),
         )),
     ];
@@ -134,7 +143,10 @@ pub async fn run(
         tokio::select! {
             now = tick.tick() => {
                 let every = settings.read().unwrap_or_else(|p| p.into_inner()).scan_interval_secs;
-                let due = last_sweep.is_none_or(|t| now - t >= Duration::from_secs(every.into()));
+                // Asked every time: it also keeps the gateway up to date.
+                let joined = scanner.joined_network().await;
+                let due = joined
+                    || last_sweep.is_none_or(|t| now - t >= Duration::from_secs(every.into()));
                 if due && sweep_task.as_ref().is_none_or(|t| t.is_finished()) {
                     last_sweep = Some(now);
                     let (sc, tx) = (scanner.clone(), swept_tx.clone());
@@ -165,13 +177,8 @@ pub async fn run(
     if let Some(t) = sweep_task {
         t.abort();
     }
-    // Usage does a final flush on shutdown; give it a moment.
-    if tokio::time::timeout(USAGE_FLUSH_GRACE, &mut usage_task)
-        .await
-        .is_err()
-    {
-        usage_task.abort();
-    }
+    // A last usage flush, and signing out of the router.
+    tokio::join!(finish(usage_task), finish(router_task));
     for t in background {
         t.abort();
     }
@@ -180,26 +187,25 @@ pub async fn run(
     result
 }
 
+/// Lets a task that saw the shutdown end by itself, but not for long.
+async fn finish(mut task: tokio::task::JoinHandle<()>) {
+    if tokio::time::timeout(STOP_GRACE, &mut task).await.is_err() {
+        task.abort();
+    }
+}
+
 async fn apply(
     engine: &SharedEngine,
     events: &broadcast::Sender<Event>,
     report: ScanReport,
     gateways: Vec<IpAddr>,
 ) {
-    let engine = engine.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        let mut eng = engine.lock().unwrap_or_else(|p| p.into_inner());
+    let news = with_engine(engine, "applying a scan report", move |eng| {
         eng.set_gateways(gateways);
         eng.apply(&report)
     })
     .await;
-    match result {
-        Ok(Ok(evs)) => {
-            for e in evs {
-                let _ = events.send(e);
-            }
-        }
-        Ok(Err(e)) => tracing::error!(error = %e, "applying scan report failed"),
-        Err(e) => tracing::error!(error = %e, "scan apply task panicked"),
+    for e in news.unwrap_or_default() {
+        let _ = events.send(e);
     }
 }

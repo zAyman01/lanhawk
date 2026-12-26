@@ -1,50 +1,25 @@
-// Helper settings, fetched at start and on `lanhawk://resync`.
+// Helper settings.
 
-import { useSyncExternalStore } from "react";
-import { api, onResync } from "./api";
+import { api } from "./api";
+import { shared } from "./shared";
 import type { Settings } from "./types";
 
-let settings: Settings | null = null;
-const listeners = new Set<() => void>();
-let started = false;
-let fetchSeq = 0;
+const settings = shared<Settings>(api.getSettings);
 
-function changed(next: Settings) {
-  settings = next;
-  for (const l of listeners) l();
-}
+export const useSettings = settings.useValue;
 
-async function refetch() {
-  const seq = ++fetchSeq;
-  try {
-    const s = await api.getSettings();
-    if (seq === fetchSeq) changed(s);
-  } catch (e) {
-    console.error("get_settings failed", e);
-  }
-}
+let last: Promise<unknown> = Promise.resolve();
 
-function start() {
-  if (started) return;
-  started = true;
-  void onResync(() => void refetch());
-  void refetch();
-}
-
-function subscribe(cb: () => void): () => void {
-  start();
-  listeners.add(cb);
-  return () => listeners.delete(cb);
-}
-
-export function useSettings(): Settings | null {
-  return useSyncExternalStore(subscribe, () => settings);
-}
-
-/** Saves through the helper; the stored result replaces local state. */
-export async function saveSettings(s: Settings): Promise<Settings> {
-  fetchSeq++;
-  const saved = await api.setSettings(s);
-  changed(saved);
-  return saved;
+/**
+ * Saves a change through the helper; what it stored replaces the local value.
+ * The helper takes all settings at once, so each change waits for the one
+ * before it instead of undoing it.
+ */
+export function saveSettings(change: Partial<Settings>): Promise<void> {
+  const save = last.then(async () => {
+    const now = settings.get();
+    if (now) settings.set(await api.setSettings({ ...now, ...change }));
+  });
+  last = save.catch(() => {});
+  return save;
 }

@@ -1,25 +1,17 @@
-use crate::{Store, StoreError};
-use lanhawk_core::{Alert, AlertKind, DeviceId, Timestamp};
+use crate::{Store, StoreError, enum_from_sql, enum_to_sql};
+use lanhawk_core::{ALERTS_REPLY_MAX, Alert, AlertKind, DeviceId, Timestamp};
 use rusqlite::{Row, params};
 
-fn kind_str(k: AlertKind) -> &'static str {
-    match k {
-        AlertKind::NewDevice => "new_device",
-        AlertKind::UntrustedOnline => "untrusted_online",
-    }
-}
+const COLS: &str = "id, ts, device, kind, value, shown";
 
 fn row_to_alert(r: &Row<'_>) -> rusqlite::Result<Alert> {
-    let kind: String = r.get(3)?;
     Ok(Alert {
         id: r.get(0)?,
         ts: Timestamp(r.get(1)?),
-        device: DeviceId(r.get(2)?),
-        kind: match kind.as_str() {
-            "new_device" => AlertKind::NewDevice,
-            _ => AlertKind::UntrustedOnline,
-        },
-        shown: r.get(4)?,
+        device: r.get::<_, Option<i64>>(2)?.map(DeviceId),
+        kind: enum_from_sql(3, r.get(3)?)?,
+        value: r.get(4)?,
+        shown: r.get(5)?,
     })
 }
 
@@ -34,15 +26,36 @@ impl Store {
         kind: AlertKind,
         at: Timestamp,
     ) -> Result<Alert, StoreError> {
+        self.insert_alert(Some(id), kind, None, at)
+    }
+
+    /// An alert about the network. What `value` means depends on `kind`.
+    pub fn record_network_alert(
+        &mut self,
+        kind: AlertKind,
+        value: Option<i64>,
+        at: Timestamp,
+    ) -> Result<Alert, StoreError> {
+        self.insert_alert(None, kind, value, at)
+    }
+
+    fn insert_alert(
+        &mut self,
+        device: Option<DeviceId>,
+        kind: AlertKind,
+        value: Option<i64>,
+        at: Timestamp,
+    ) -> Result<Alert, StoreError> {
         self.conn.execute(
-            "INSERT INTO alerts (ts, device, kind) VALUES (?1, ?2, ?3)",
-            params![at.0, id.0, kind_str(kind)],
+            "INSERT INTO alerts (ts, device, kind, value) VALUES (?1, ?2, ?3, ?4)",
+            params![at.0, device.map(|d| d.0), enum_to_sql(&kind), value],
         )?;
         Ok(Alert {
             id: self.conn.last_insert_rowid(),
             ts: at,
-            device: id,
+            device,
             kind,
+            value,
             shown: false,
         })
     }
@@ -56,12 +69,23 @@ impl Store {
         Ok(ts.map(Timestamp))
     }
 
+    /// Alerts raised in `[from, to]`, newest first, at most
+    /// `ALERTS_REPLY_MAX`.
+    pub fn alerts(&self, from: Timestamp, to: Timestamp) -> Result<Vec<Alert>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {COLS} FROM alerts WHERE ts >= ?1 AND ts <= ?2 \
+             ORDER BY ts DESC, id DESC LIMIT ?3"
+        ))?;
+        let rows = stmt.query_map(params![from.0, to.0, ALERTS_REPLY_MAX as i64], row_to_alert)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Alerts raised while no app was there to show them, oldest first, at
     /// most [`UNSHOWN_ALERTS_MAX`] of them.
     pub fn unshown_alerts(&self) -> Result<Vec<Alert>, StoreError> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT id, ts, device, kind, shown FROM alerts WHERE shown = 0 ORDER BY ts, id LIMIT ?1",
-        )?;
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {COLS} FROM alerts WHERE shown = 0 ORDER BY ts, id LIMIT ?1"
+        ))?;
         let rows = stmt.query_map([UNSHOWN_ALERTS_MAX as i64], row_to_alert)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -76,5 +100,48 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_alerts_have_a_value_and_no_device() {
+        let mut s = Store::open_in_memory().unwrap();
+        let a = s
+            .record_network_alert(AlertKind::InternetBack, Some(90_000), Timestamp(5))
+            .unwrap();
+        assert_eq!((a.device, a.value), (None, Some(90_000)));
+        assert_eq!(
+            s.alerts(Timestamp(0), Timestamp(9)).unwrap(),
+            std::slice::from_ref(&a)
+        );
+        assert_eq!(s.unshown_alerts().unwrap(), [a]);
+    }
+
+    #[test]
+    fn alerts_of_a_period_newest_first() {
+        let mut s = Store::open_in_memory().unwrap();
+        for t in [1, 5, 9, 20] {
+            s.record_network_alert(AlertKind::InternetDown, None, Timestamp(t))
+                .unwrap();
+        }
+        let got = s.alerts(Timestamp(5), Timestamp(9)).unwrap();
+        assert_eq!(got.iter().map(|a| a.ts.0).collect::<Vec<_>>(), [9, 5]);
+    }
+
+    #[test]
+    fn a_long_list_of_alerts_keeps_the_newest() {
+        let mut s = Store::open_in_memory().unwrap();
+        let all = ALERTS_REPLY_MAX as i64 + 2;
+        for t in 1..=all {
+            s.record_network_alert(AlertKind::InternetDown, None, Timestamp(t))
+                .unwrap();
+        }
+        let got = s.alerts(Timestamp(0), Timestamp(all)).unwrap();
+        assert_eq!(got.len(), ALERTS_REPLY_MAX);
+        assert_eq!((got[0].ts.0, got.last().unwrap().ts.0), (all, 3));
     }
 }

@@ -5,6 +5,15 @@ use lanhawk_core::{SampleKind, Timestamp};
 use lanhawk_metrics::probe::ProbeTargets;
 use lanhawk_metrics::win::{Prober, dns_round};
 
+#[test]
+#[ignore = "needs a PC that answers its own pings"]
+fn live_this_pc_answers_itself() {
+    use lanhawk_metrics::win::{PING_TIMEOUT, icmp};
+
+    let rtt = icmp::ping(std::net::Ipv4Addr::LOCALHOST, PING_TIMEOUT).unwrap();
+    assert!(rtt.is_some_and(|t| t <= PING_TIMEOUT), "{rtt:?}");
+}
+
 #[tokio::test]
 #[ignore = "needs internet access"]
 async fn live_ping_round_has_public_targets() {
@@ -17,6 +26,45 @@ async fn live_ping_round_has_public_targets() {
     assert!(samples.iter().all(|s| s.kind == SampleKind::Ping));
     assert!(samples.iter().any(|s| s.ms.is_some()), "{samples:?}");
     eprintln!("{samples:?}");
+}
+
+/// The system measures the wait in coarse steps, so when a ping goes out must
+/// not matter: a slow host would lose pings that were answered.
+#[tokio::test]
+#[ignore = "needs a network"]
+async fn live_unanswered_pings_wait_the_full_timeout() {
+    use lanhawk_metrics::win::{PING_TIMEOUT, icmp};
+    use std::net::Ipv4Addr;
+    use std::time::{Duration, Instant};
+
+    // Reserved for documentation: nobody answers.
+    let nobody = Ipv4Addr::new(192, 0, 2, 1);
+    let mut pings = Vec::new();
+    for _ in 0..20 {
+        pings.push(tokio::task::spawn_blocking(move || {
+            let start = Instant::now();
+            let answer = icmp::ping(nobody, PING_TIMEOUT).unwrap();
+            (answer, start.elapsed())
+        }));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for p in pings {
+        let (answer, waited) = p.await.unwrap();
+        assert_eq!(answer, None);
+        assert!(waited >= PING_TIMEOUT, "gave up after {waited:?}");
+    }
+    // A round itself is over in time for the next one.
+    let start = Instant::now();
+    let targets = ProbeTargets {
+        gateway: Some(nobody),
+        ..ProbeTargets::default()
+    };
+    let samples = Prober::default()
+        .ping_round(&targets, Timestamp::now())
+        .await;
+    assert_eq!(samples[0].ms, None);
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(1), "{took:?}");
 }
 
 #[tokio::test]

@@ -1,41 +1,16 @@
-use crate::{Store, StoreError};
-use lanhawk_core::{Device, DeviceId, DeviceType, Mac, Observation, ObserveOutcome, Timestamp};
+use crate::{Store, StoreError, enum_from_sql, enum_to_sql};
+use lanhawk_core::{
+    DEVICES_REPLY_MAX, Device, DeviceId, Mac, Observation, ObserveOutcome, Timestamp, TypeGuess,
+    TypeSource,
+};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 const DEVICE_COLS: &str = "id, mac, private_mac, ip, hostname, vendor, device_type, first_seen, \
-     last_seen, online, label, pinned, trusted, merged_into";
+     last_seen, online, label, pinned, trusted, merged_into, type_rank";
 
-pub(crate) fn type_str(t: DeviceType) -> &'static str {
-    match t {
-        DeviceType::Router => "router",
-        DeviceType::Pc => "pc",
-        DeviceType::Phone => "phone",
-        DeviceType::Tablet => "tablet",
-        DeviceType::Tv => "tv",
-        DeviceType::Printer => "printer",
-        DeviceType::Speaker => "speaker",
-        DeviceType::Camera => "camera",
-        DeviceType::Console => "console",
-        DeviceType::Iot => "iot",
-        DeviceType::Unknown => "unknown",
-    }
-}
-
-fn parse_type(s: &str) -> DeviceType {
-    match s {
-        "router" => DeviceType::Router,
-        "pc" => DeviceType::Pc,
-        "phone" => DeviceType::Phone,
-        "tablet" => DeviceType::Tablet,
-        "tv" => DeviceType::Tv,
-        "printer" => DeviceType::Printer,
-        "speaker" => DeviceType::Speaker,
-        "camera" => DeviceType::Camera,
-        "console" => DeviceType::Console,
-        "iot" => DeviceType::Iot,
-        _ => DeviceType::Unknown,
-    }
-}
+/// Takes the type `?3` when its rank `?4` beats the stored one.
+pub(crate) const SET_BETTER_TYPE: &str = "device_type = CASE WHEN ?4 > type_rank THEN ?3 \
+     ELSE device_type END, type_rank = max(type_rank, ?4)";
 
 fn conversion_error(col: usize, msg: String) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(col, rusqlite::types::Type::Text, msg.into())
@@ -53,7 +28,7 @@ fn row_to_device(r: &Row<'_>) -> rusqlite::Result<Device> {
             .transpose()?,
         hostname: r.get(4)?,
         vendor: r.get(5)?,
-        device_type: parse_type(&r.get::<_, String>(6)?),
+        device_type: enum_from_sql(6, r.get(6)?)?,
         first_seen: Timestamp(r.get(7)?),
         last_seen: Timestamp(r.get(8)?),
         online: r.get(9)?,
@@ -61,6 +36,7 @@ fn row_to_device(r: &Row<'_>) -> rusqlite::Result<Device> {
         pinned: r.get(11)?,
         trusted: r.get(12)?,
         merged_into: r.get::<_, Option<i64>>(13)?.map(DeviceId),
+        type_by_user: r.get::<_, i64>(14)? == TypeSource::User as i64,
     })
 }
 
@@ -90,50 +66,46 @@ impl Store {
     pub fn observe(
         &mut self,
         obs: &Observation,
-        device_type: DeviceType,
+        guess: TypeGuess,
         now: Timestamp,
     ) -> Result<ObserveOutcome, StoreError> {
         let tx = self.conn.transaction()?;
         let ip = obs.ip.to_string();
-        let (id, is_new, came_online) = match resolve_mac(&tx, &obs.mac)? {
+        let (type_name, rank) = (enum_to_sql(&guess.device_type), guess.source as i64);
+        let (id, before) = match resolve_mac(&tx, &obs.mac)? {
             None => {
                 tx.execute(
                     "INSERT INTO devices (mac, private_mac, ip, hostname, vendor, device_type, \
-                     first_seen, last_seen, online) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, 1)",
+                     type_rank, first_seen, last_seen, online, trusted) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, 1, ?9)",
                     params![
                         obs.mac.to_string(),
                         obs.mac.is_private(),
                         ip,
                         obs.hostname,
                         obs.vendor,
-                        type_str(device_type),
-                        now.0
+                        type_name,
+                        rank,
+                        now.0,
+                        obs.is_this_pc()
                     ],
                 )?;
-                (DeviceId(tx.last_insert_rowid()), true, true)
+                (DeviceId(tx.last_insert_rowid()), None)
             }
             Some(id) => {
-                let was_online: bool =
-                    tx.query_row("SELECT online FROM devices WHERE id = ?1", [id.0], |r| {
-                        r.get(0)
-                    })?;
+                let before = get(&tx, id)?;
                 tx.execute(
-                    "UPDATE devices SET ip = ?2, last_seen = max(last_seen, ?3), online = 1, \
-                     hostname = coalesce(?4, hostname), vendor = coalesce(?5, vendor), \
-                     device_type = CASE WHEN device_type = 'unknown' THEN ?6 ELSE device_type END \
-                     WHERE id = ?1",
-                    params![
-                        id.0,
-                        ip,
-                        now.0,
-                        obs.hostname,
-                        obs.vendor,
-                        type_str(device_type)
-                    ],
+                    &format!(
+                        "UPDATE devices SET ip = ?2, last_seen = max(last_seen, ?5), online = 1, \
+                         hostname = coalesce(?6, hostname), vendor = coalesce(?7, vendor), \
+                         {SET_BETTER_TYPE} WHERE id = ?1"
+                    ),
+                    params![id.0, ip, type_name, rank, now.0, obs.hostname, obs.vendor],
                 )?;
-                (id, false, !was_online)
+                (id, Some(before))
             }
         };
+        let came_online = before.as_ref().is_none_or(|b| !b.online);
         if came_online {
             tx.execute(
                 "INSERT INTO device_presence (device, start) VALUES (?1, ?2)",
@@ -143,9 +115,10 @@ impl Store {
         let device = get(&tx, id)?;
         tx.commit()?;
         Ok(ObserveOutcome {
-            device,
-            is_new,
+            is_new: before.is_none(),
             came_online,
+            changed: before.is_none_or(|b| !b.same_details(&device)),
+            device,
         })
     }
 
@@ -170,13 +143,14 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// All surviving devices: pinned first, then most recently seen.
+    /// Surviving devices: pinned first, then most recently seen, at most
+    /// `DEVICES_REPLY_MAX`.
     pub fn list_devices(&self) -> Result<Vec<Device>, StoreError> {
         let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT {DEVICE_COLS} FROM devices WHERE merged_into IS NULL \
-             ORDER BY pinned DESC, last_seen DESC, id"
+             ORDER BY pinned DESC, last_seen DESC, id LIMIT ?1"
         ))?;
-        let rows = stmt.query_map([], row_to_device)?;
+        let rows = stmt.query_map([DEVICES_REPLY_MAX as i64], row_to_device)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
@@ -197,8 +171,15 @@ mod tests {
             ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, last_octet)),
             hostname: hostname.map(str::to_owned),
             vendor: None,
-            type_hint: None,
+            type_hint: TypeGuess::UNKNOWN,
             source: ObservationSource::Arp,
+        }
+    }
+
+    fn guess(device_type: DeviceType) -> TypeGuess {
+        TypeGuess {
+            device_type,
+            source: TypeSource::Vendor,
         }
     }
 
@@ -208,7 +189,7 @@ mod tests {
         let o = s
             .observe(
                 &obs("da:00:00:00:00:01", 10, None),
-                DeviceType::Unknown,
+                TypeGuess::UNKNOWN,
                 Timestamp(0),
             )
             .unwrap();
@@ -222,18 +203,38 @@ mod tests {
     }
 
     #[test]
+    fn this_pc_is_trusted_until_the_user_says_otherwise() {
+        let mut s = Store::open_in_memory().unwrap();
+        let mut see = |o: &Observation, t| {
+            s.observe(o, TypeGuess::UNKNOWN, Timestamp(t))
+                .unwrap()
+                .device
+        };
+        let me = Observation {
+            source: ObservationSource::SelfAdapter,
+            ..obs("00:11:22:33:44:01", 10, None)
+        };
+        assert!(see(&me, 0).trusted);
+        assert!(!see(&obs("00:11:22:33:44:55", 11, None), 0).trusted);
+        let id = see(&me, 1).id;
+        s.set_trusted(id, false).unwrap();
+        let again = s.observe(&me, TypeGuess::UNKNOWN, Timestamp(2)).unwrap();
+        assert!(!again.device.trusted);
+    }
+
+    #[test]
     fn repeat_observation_is_not_new() {
         let mut s = Store::open_in_memory().unwrap();
         s.observe(
             &obs("00:11:22:33:44:55", 10, None),
-            DeviceType::Unknown,
+            TypeGuess::UNKNOWN,
             Timestamp(0),
         )
         .unwrap();
         let o = s
             .observe(
                 &obs("00:11:22:33:44:55", 11, None),
-                DeviceType::Unknown,
+                TypeGuess::UNKNOWN,
                 Timestamp(500),
             )
             .unwrap();
@@ -244,6 +245,30 @@ mod tests {
             Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 11)))
         );
         assert!(!o.device.private_mac);
+        // The clock was set back: last seen does not go back with it.
+        let o = s
+            .observe(
+                &obs("00:11:22:33:44:55", 11, None),
+                TypeGuess::UNKNOWN,
+                Timestamp(400),
+            )
+            .unwrap();
+        assert_eq!(o.device.last_seen, Timestamp(500));
+    }
+
+    #[test]
+    fn a_new_name_or_vendor_replaces_the_old_one() {
+        let mut s = Store::open_in_memory().unwrap();
+        let mut see = |name: &str| {
+            let o = Observation {
+                vendor: Some(format!("{name} Inc.")),
+                ..obs("00:11:22:33:44:55", 10, Some(name))
+            };
+            let seen = s.observe(&o, TypeGuess::UNKNOWN, Timestamp(0)).unwrap();
+            (seen.device.hostname.unwrap(), seen.device.vendor.unwrap())
+        };
+        see("old");
+        assert_eq!(see("new"), ("new".to_owned(), "new Inc.".to_owned()));
     }
 
     #[test]
@@ -252,7 +277,7 @@ mod tests {
         let id = s
             .observe(
                 &obs("00:11:22:33:44:55", 10, None),
-                DeviceType::Unknown,
+                TypeGuess::UNKNOWN,
                 Timestamp(0),
             )
             .unwrap()
@@ -264,7 +289,7 @@ mod tests {
         let o = s
             .observe(
                 &obs("00:11:22:33:44:55", 10, None),
-                DeviceType::Unknown,
+                TypeGuess::UNKNOWN,
                 Timestamp(120_000),
             )
             .unwrap();
@@ -284,14 +309,14 @@ mod tests {
         let mut s = Store::open_in_memory().unwrap();
         s.observe(
             &obs("00:11:22:33:44:55", 10, Some("tv")),
-            DeviceType::Tv,
+            guess(DeviceType::Tv),
             Timestamp(0),
         )
         .unwrap();
         let o = s
             .observe(
                 &obs("00:11:22:33:44:55", 10, None),
-                DeviceType::Pc,
+                guess(DeviceType::Pc),
                 Timestamp(1),
             )
             .unwrap();
@@ -301,18 +326,56 @@ mod tests {
     }
 
     #[test]
+    fn stronger_source_corrects_the_type_and_weaker_does_not() {
+        let mut s = Store::open_in_memory().unwrap();
+        let mut seen_as = |device_type, source| {
+            let guess = TypeGuess {
+                device_type,
+                source,
+            };
+            let o = s
+                .observe(&obs("00:11:22:33:44:55", 10, None), guess, Timestamp(0))
+                .unwrap();
+            (o.device.device_type, o.changed)
+        };
+        use {DeviceType as T, TypeSource as S};
+        assert_eq!(seen_as(T::Iot, S::Vendor), (T::Iot, true));
+        assert_eq!(seen_as(T::Tv, S::Hostname), (T::Tv, true));
+        assert_eq!(seen_as(T::Iot, S::Vendor), (T::Tv, false));
+        assert_eq!(seen_as(T::Pc, S::Hostname), (T::Tv, false));
+    }
+
+    #[test]
+    fn a_name_learned_later_is_a_change() {
+        let mut s = Store::open_in_memory().unwrap();
+        let mut seen = |host| {
+            s.observe(
+                &obs("00:11:22:33:44:55", 10, host),
+                TypeGuess::UNKNOWN,
+                Timestamp(0),
+            )
+            .unwrap()
+            .changed
+        };
+        assert!(seen(None));
+        assert!(!seen(None));
+        assert!(seen(Some("tv")));
+        assert!(!seen(None));
+    }
+
+    #[test]
     fn unknown_type_upgraded_by_later_guess() {
         let mut s = Store::open_in_memory().unwrap();
         s.observe(
             &obs("00:11:22:33:44:55", 10, None),
-            DeviceType::Unknown,
+            TypeGuess::UNKNOWN,
             Timestamp(0),
         )
         .unwrap();
         let o = s
             .observe(
                 &obs("00:11:22:33:44:55", 10, None),
-                DeviceType::Phone,
+                guess(DeviceType::Phone),
                 Timestamp(1),
             )
             .unwrap();
@@ -320,17 +383,32 @@ mod tests {
     }
 
     #[test]
+    fn a_full_list_keeps_the_pinned_and_the_most_recent() {
+        let mut s = Store::open_in_memory().unwrap();
+        let all = DEVICES_REPLY_MAX as i64 + 2;
+        for n in 1..=all {
+            let mac = format!("00:00:00:00:{:02x}:{:02x}", n / 256, n % 256);
+            s.observe(&obs(&mac, 1, None), TypeGuess::UNKNOWN, Timestamp(n))
+                .unwrap();
+        }
+        s.set_pinned(DeviceId(1), true).unwrap();
+        let ids: Vec<_> = s.list_devices().unwrap().iter().map(|d| d.id.0).collect();
+        assert_eq!(ids.len(), DEVICES_REPLY_MAX);
+        assert_eq!((ids[0], ids[1], ids.last()), (1, all, Some(&4)));
+    }
+
+    #[test]
     fn list_devices_pinned_first_then_recent() {
         let mut s = Store::open_in_memory().unwrap();
         s.observe(
             &obs("00:00:00:00:00:01", 1, None),
-            DeviceType::Unknown,
+            TypeGuess::UNKNOWN,
             Timestamp(10),
         )
         .unwrap();
         s.observe(
             &obs("00:00:00:00:00:02", 2, None),
-            DeviceType::Unknown,
+            TypeGuess::UNKNOWN,
             Timestamp(20),
         )
         .unwrap();
@@ -352,7 +430,7 @@ mod tests {
             let id = s
                 .observe(
                     &obs("00:11:22:33:44:55", 10, None),
-                    DeviceType::Unknown,
+                    TypeGuess::UNKNOWN,
                     Timestamp(0),
                 )
                 .unwrap()
@@ -360,7 +438,7 @@ mod tests {
                 .id;
             s.observe(
                 &obs("00:11:22:33:44:55", 10, None),
-                DeviceType::Unknown,
+                TypeGuess::UNKNOWN,
                 Timestamp(9_000),
             )
             .unwrap();
@@ -381,7 +459,7 @@ mod tests {
         let path = dir.path().join("t.db");
         drop(Store::open(&path).unwrap());
         let s = Store::open(&path).unwrap();
-        assert_eq!(s.schema_version().unwrap(), 4);
+        assert_eq!(s.schema_version().unwrap(), 5);
     }
 
     #[test]

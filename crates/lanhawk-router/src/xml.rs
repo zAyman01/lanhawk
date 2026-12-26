@@ -1,11 +1,12 @@
-//! Flat view of small UPnP XML documents. Reads LAN input: bounded depth and
-//! element count, no panics.
+//! Flat view of the XML documents routers answer with. Reads LAN input: bounded
+//! depth and element count, no panics.
 
 use quick_xml::Reader;
 use quick_xml::events::Event;
 
 const MAX_DEPTH: usize = 32;
-const MAX_ELEMENTS: usize = 5000;
+/// A FRITZ!Box lists a few hundred devices with some forty values each.
+const MAX_ELEMENTS: usize = 50_000;
 
 /// Every element as `(local name, own text)`, in closing order: children come
 /// before their parent. `None` for malformed or oversized documents.
@@ -86,11 +87,24 @@ mod tests {
     }
 
     #[test]
-    fn malformed_deep_and_custom_entities_rejected() {
+    fn malformed_and_custom_entities_rejected() {
         assert!(closed_elements("<a><b></a>").is_none());
         assert!(closed_elements("<a>").is_none());
         assert!(closed_elements("<a>&boom;</a>").is_none());
-        assert!(closed_elements(&"<a>".repeat(100)).is_none());
+    }
+
+    #[test]
+    fn depth_is_limited() {
+        let nested = |n: usize| format!("{}{}", "<a>".repeat(n), "</a>".repeat(n));
+        assert!(closed_elements(&nested(MAX_DEPTH)).is_some());
+        assert!(closed_elements(&nested(MAX_DEPTH + 1)).is_none());
+    }
+
+    #[test]
+    fn number_of_elements_is_limited() {
+        let flat = |n: usize| format!("<r>{}</r>", "<a/>".repeat(n - 1));
+        assert!(closed_elements(&flat(MAX_ELEMENTS)).is_some());
+        assert!(closed_elements(&flat(MAX_ELEMENTS + 1)).is_none());
     }
 
     proptest! {

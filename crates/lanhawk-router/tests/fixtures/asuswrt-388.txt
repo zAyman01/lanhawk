@@ -1,0 +1,35 @@
+@@release
+@@model
+RT-AX88U
+
+
+@@asus
+3.0.0.4
+388
+24198
+@@uptime
+90061.20 300000.00
+@@leases
+86400 a8:a1:59:10:20:30 192.168.50.20 nas 01:a8:a1:59:10:20:30
+@@neigh
+192.168.50.20 dev br0 lladdr a8:a1:59:10:20:30 REACHABLE
+192.168.50.31 dev br0 lladdr 5c:cf:7f:01:02:03 STALE
+198.51.100.1 dev eth0 lladdr 00:01:5c:aa:bb:cc REACHABLE
+@@addr
+1: lo    inet 127.0.0.1/8 scope host lo\       valid_lft forever preferred_lft forever
+2: eth0    inet 198.51.100.23/24 brd 198.51.100.255 scope global eth0\       valid_lft forever preferred_lft forever
+18: br0    inet 192.168.50.1/24 brd 192.168.50.255 scope global br0\       valid_lft forever preferred_lft forever
+@@route
+Iface	Destination	Gateway 	Flags	RefCnt	Use	Metric	Mask		MTU	Window	IRTT
+eth0	00000000	016433C6	0003	0	0	0	00000000	0	0	0
+br0	0032A8C0	00000000	0001	0	0	0	00FFFFFF	0	0	0
+@@wan
+@@dev
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo: 1000 10 0 0 0 0 0 0 1000 10 0 0 0 0 0 0
+  eth0: 7000000000 5000000 0 0 0 0 0 0 800000000 3000000 0 0 0 0 0 0
+   br0: 900000000 4000000 0 0 0 0 0 0 7100000000 5100000 0 0 0 0 0 0
+@@firewall
+@@nlbw
+@@end

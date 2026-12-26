@@ -1,41 +1,20 @@
+import { useMemo } from "react";
 import { motion } from "framer-motion";
 import { X } from "lucide-react";
-import { api } from "../api";
 import { bytes } from "../format";
-import { rangeBucket } from "../usageMath";
-import type { LanEvent, UsageRange } from "../types";
+import type { UsageRange } from "../types";
+import { useUsageOf, type UsageKind } from "../usage";
+import { fillPoints, rangeBucket, rangeStart } from "../usageMath";
+import { TrafficBars } from "./TrafficBars";
 import type { UsageRow } from "./UsageTable";
-import { UsageHistory, type PointTick } from "./UsageHistory";
 
-/** Whose usage a row is: decides the query and the live events. */
-export type UsageKind = "app" | "device";
-
-const sources = {
-  app: (id: number) => ({
-    load: (range: UsageRange) => api.usageApp(id, range),
-    tick: (e: LanEvent): PointTick | null => {
-      if (e.type !== "usage_tick") return null;
-      const a = e.data.apps.find((x) => x.app_id === id);
-      return a ? { at: e.data.at, bytes_in: a.bytes_in, bytes_out: a.bytes_out } : null;
-    },
-  }),
-  device: (id: number) => ({
-    load: (range: UsageRange) => api.deviceUsage(id, range),
-    tick: (e: LanEvent): PointTick | null => {
-      if (e.type !== "device_usage_tick") return null;
-      const d = e.data.devices.find((x) => x.device_id === id);
-      return d ? { at: e.data.hour, bytes_in: d.bytes_in, bytes_out: d.bytes_out } : null;
-    },
-  }),
-};
-
-/** The history chart of one app or device. */
+/** Traffic of one app or device over time. */
 export function HistoryOf({
   kind,
   id,
   name,
   range,
-  height,
+  height = 180,
 }: {
   kind: UsageKind;
   id: number;
@@ -43,15 +22,20 @@ export function HistoryOf({
   range: UsageRange;
   height?: number;
 }) {
-  const s = sources[kind](id);
+  const live = useUsageOf(kind, id, range);
+  const points = useMemo(
+    () => live.data && fillPoints(live.data, rangeBucket(live.range), rangeStart(live.range), Date.now()),
+    [live.data, live.range],
+  );
+  if (live.error) return <p className="text-sm text-bad">{live.error}</p>;
+  if (!points) return <div className="animate-pulse rounded bg-surface-2" style={{ height }} />;
   return (
-    <UsageHistory
-      id={`${kind}-${id}`}
+    <TrafficBars
       name={name}
-      range={range}
-      load={() => s.load(range)}
-      tick={s.tick}
+      points={points}
+      bucket={rangeBucket(live.range)}
       height={height}
+      stale={live.loading}
     />
   );
 }

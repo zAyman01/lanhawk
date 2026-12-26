@@ -1,9 +1,12 @@
 import { useState } from "react";
-import { Check, Minus, RefreshCw } from "lucide-react";
+import { Check, ExternalLink, Minus, RefreshCw } from "lucide-react";
 import { api, errorText } from "../api";
+import { span } from "../format";
 import { ADAPTER_LABEL, useRouter } from "../router";
+import { routerName } from "../routerKinds";
 import { useHelperState } from "../store";
 import type { RouterStatus } from "../types";
+import { Button } from "./Button";
 import { RouterLogin } from "./RouterLogin";
 
 /** The router Lanhawk found, what it offers, and its login. */
@@ -30,54 +33,37 @@ export function RouterPanel() {
     }
   };
 
-  const seen = router.detected.find((d) => d.kind === router.adapter);
-  const showForm = editing || (router.hint === "add_login" && !router.login);
+  const wanted = router.hint === "add_login" && !router.login;
+  const showForm = editing || wanted;
   return (
     <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div aria-live="polite">
-          <p className="font-medium">{router.model ?? seen?.detail ?? `Router at ${router.gateway}`}</p>
+          <p className="font-medium">{routerName(router)}</p>
           <p className="mt-0.5 text-sm text-muted">
             {router.checking ? "Checking…" : `${ADAPTER_LABEL[router.adapter]}, ${router.gateway}`}
           </p>
         </div>
-        <div className="flex gap-2 text-sm">
-          <button
-            type="button"
-            disabled={router.checking}
-            onClick={() => void run(api.detectRouter())}
-            className="flex items-center gap-2 rounded-lg border border-line px-3 py-1.5 hover:bg-surface-2 disabled:opacity-60"
-          >
+        <div className="flex flex-wrap gap-2">
+          {router.admin_page && <OpenRouterPage onError={setError} />}
+          <Button disabled={router.checking} onClick={() => void run(api.detectRouter())}>
             <RefreshCw className={`size-4 ${router.checking ? "animate-spin" : ""}`} aria-hidden />
             Check again
-          </button>
+          </Button>
           {router.login ? (
             <>
-              <button
-                type="button"
-                aria-expanded={editing}
-                onClick={() => setEditing((v) => !v)}
-                className="rounded-lg border border-line px-3 py-1.5 hover:bg-surface-2"
-              >
+              <Button aria-expanded={editing} onClick={() => setEditing((v) => !v)}>
                 Change login
-              </button>
-              <button
-                type="button"
-                onClick={() => void run(api.clearRouterCredentials())}
-                className="rounded-lg border border-line px-3 py-1.5 text-bad hover:bg-surface-2"
-              >
+              </Button>
+              <Button look="danger" onClick={() => void run(api.clearRouterCredentials())}>
                 Remove login
-              </button>
+              </Button>
             </>
           ) : (
-            !showForm && (
-              <button
-                type="button"
-                onClick={() => setEditing(true)}
-                className="rounded-lg border border-line px-3 py-1.5 hover:bg-surface-2"
-              >
+            !wanted && (
+              <Button aria-expanded={editing} onClick={() => setEditing((v) => !v)}>
                 Add login
-              </button>
+              </Button>
             )
           )}
         </div>
@@ -87,18 +73,15 @@ export function RouterPanel() {
           {error ?? router.error}
         </p>
       )}
+      <Facts router={router} />
       <Abilities router={router} />
       {router.hint === "install_nlbwmon" && <InstallHint />}
       {showForm && (
         <div className="border-t border-line pt-4">
-          {router.hint === "add_login" && (
-            <p className="mb-4 text-sm text-muted">
-              This looks like an OpenWrt router. With its login, Lanhawk can show data use per device.
-              The login is stored encrypted on this PC and used only for this router.
-            </p>
-          )}
           <RouterLogin
-            suggested={router.adapter}
+            // A new detection can recognize another router.
+            key={router.detected[0]?.kind}
+            router={router}
             onSaved={() => {
               setEditing(false);
               setError(null);
@@ -110,22 +93,58 @@ export function RouterPanel() {
   );
 }
 
+/** Opens the router's own settings page in the browser. */
+export function OpenRouterPage({ onError }: { onError: (text: string | null) => void }) {
+  return (
+    <Button
+      onClick={() =>
+        api.openRouterPage().then(
+          () => onError(null),
+          (e: unknown) => onError(errorText(e)),
+        )
+      }
+    >
+      <ExternalLink className="size-4" aria-hidden />
+      Open router page
+    </Button>
+  );
+}
+
+function Facts({ router }: { router: RouterStatus }) {
+  const facts: [string, string | null][] = [
+    ["Maker", router.maker === routerName(router) ? null : router.maker],
+    ["Version", router.firmware],
+    ["Running for", router.uptime_secs === null ? null : span(router.uptime_secs * 1_000)],
+    ["Internet address", router.external_ip],
+    ["Connected devices", router.clients === null ? null : `${router.clients}`],
+  ];
+  const known = facts.filter(([, v]) => v !== null);
+  if (known.length === 0) return null;
+  return (
+    <dl className="flex flex-wrap gap-x-8 gap-y-2 text-sm">
+      {known.map(([k, v]) => (
+        <div key={k}>
+          <dt className="text-muted">{k}</dt>
+          <dd className="select-text">{v}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
 function Abilities({ router }: { router: RouterStatus }) {
   const c = router.capabilities;
   const items: [string, boolean][] = [
     ["Names of connected devices", c.list_clients],
     ["Data use per device", c.client_traffic],
-    ["Whole-network internet speed", c.wan_totals],
+    ["Internet speed and data use of the whole network", c.wan_totals],
+    ["Ports open to the internet", router.port_forwards !== null],
   ];
   return (
     <ul className="flex flex-wrap gap-x-6 gap-y-1.5 text-sm">
       {items.map(([label, on]) => (
         <li key={label} className={`flex items-center gap-2 ${on ? "" : "text-muted"}`}>
-          {on ? (
-            <Check className="size-4 text-good" aria-hidden />
-          ) : (
-            <Minus className="size-4" aria-hidden />
-          )}
+          {on ? <Check className="size-4 text-good" aria-hidden /> : <Minus className="size-4" aria-hidden />}
           {label}
           <span className="sr-only">{on ? "available" : "not available"}</span>
         </li>

@@ -2,6 +2,7 @@
 //! pinned at the first login.
 
 use crate::RouterError;
+use crate::net::{down, refused};
 use lanhawk_core::Secret;
 use russh::ChannelMsg;
 use russh::client::{self, Handle};
@@ -97,10 +98,6 @@ impl std::fmt::Debug for Session {
     }
 }
 
-fn down(e: impl std::fmt::Display) -> RouterError {
-    RouterError::Unreachable(e.to_string())
-}
-
 impl Session {
     pub fn new(addr: SocketAddr, username: String, auth: Auth, pinned: Option<String>) -> Session {
         Session {
@@ -134,6 +131,8 @@ impl Session {
             .map_err(|e| {
                 if self.host.lock().unwrap_or_else(|p| p.into_inner()).refused {
                     RouterError::HostKeyChanged
+                } else if let russh::Error::IO(e) = &e {
+                    refused(e, self.addr.port())
                 } else {
                     down(e)
                 }

@@ -5,10 +5,10 @@ pub mod identity;
 pub mod resolver;
 pub mod tally;
 
-pub use buckets::{day_start, hour_start, range_start, split_hours};
+pub use buckets::{day_start, hour_start, plan_cycle, range_start, split_hours};
 pub use identity::{AppIdentity, exe_identity, is_svchost, svchost_identity};
 pub use resolver::{ProcessOs, Resolver};
-pub use tally::{Counts, Direction, Tally, attribute, classify, is_loopback};
+pub use tally::{Counts, Direction, Tally, attribute, classify, is_internet, is_loopback};
 
 #[cfg(windows)]
 pub mod win;

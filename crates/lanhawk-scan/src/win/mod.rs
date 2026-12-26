@@ -4,16 +4,19 @@
 pub mod iphlp;
 pub mod listeners;
 
-use crate::ScanReport;
-use crate::subnet::{Ipv4Net, dns_servers, select_interfaces, sweep_targets};
+use crate::identity::Identity;
+use crate::subnet::{IfInfo, Ipv4Net, dns_servers, select_interfaces, sweep_targets};
+use crate::{ScanReport, wol};
 use iphlp::{arp_sweep, interfaces, neighbor_table, send_arp};
-use lanhawk_core::{DeviceType, Mac, Observation, ObservationSource, Timestamp};
+use lanhawk_core::{
+    DeviceType, Mac, Observation, ObservationSource, Timestamp, TypeGuess, TypeSource,
+};
 use listeners::{Hit, nbstat, spawn_mdns, spawn_ssdp};
 use mdns_sd::ServiceDaemon;
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr};
-use std::sync::{Arc, Mutex};
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
@@ -24,21 +27,70 @@ const NBSTAT_CONCURRENCY: usize = 32;
 const NBSTAT_RETRY_AFTER: Duration = Duration::from_secs(600);
 /// Listener hits are batched into one partial report per window.
 const HIT_DEBOUNCE: Duration = Duration::from_secs(2);
+/// How often, and after what pause, an address that answered the last sweep
+/// but not this one is asked again.
+const ARP_RETRIES: usize = 2;
+const ARP_RETRY_AFTER: Duration = Duration::from_secs(1);
+/// Wake-on-LAN packets sent, in case one is lost.
+const WAKE_PACKETS: usize = 3;
 
+/// What devices said about themselves. Kept by MAC: addresses move from one
+/// device to another.
 #[derive(Debug, Default)]
 struct Names {
-    /// Hostname and type hint learned from mDNS or NetBIOS, by address.
-    by_ip: HashMap<IpAddr, (Option<String>, Option<DeviceType>)>,
+    known: HashMap<Mac, Identity>,
     /// When a NetBIOS query last went unanswered.
-    nbstat_miss: HashMap<IpAddr, Instant>,
+    nbstat_miss: HashMap<Mac, Instant>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// The adapters that connect this PC to its real networks, looked up now.
+fn connected() -> Vec<IfInfo> {
+    match interfaces() {
+        Ok(all) => select_interfaces(&all).into_iter().cloned().collect(),
+        Err(e) => {
+            tracing::warn!(error = %e, "adapter list failed");
+            Vec::new()
+        }
+    }
+}
+
+/// This PC's address on each of its real networks, looked up now. Empty
+/// without a connection.
+pub fn networks() -> Vec<Ipv4Net> {
+    connected().into_iter().flat_map(|i| i.ipv4).collect()
+}
+
+/// Sends a Wake-on-LAN packet for `mac` into every network of this PC.
+pub fn wake(mac: Mac) -> io::Result<()> {
+    let networks = networks();
+    if networks.is_empty() {
+        return Err(io::ErrorKind::NetworkUnreachable.into());
+    }
+    let packet = wol::magic_packet(mac);
+    for net in networks {
+        let sock = UdpSocket::bind((net.addr, 0))?;
+        sock.set_broadcast(true)?;
+        for _ in 0..WAKE_PACKETS {
+            sock.send_to(&packet, (wol::broadcast(net), wol::PORT))?;
+        }
+    }
+    Ok(())
 }
 
 pub struct Scanner {
     names: Arc<Mutex<Names>>,
     /// Addresses the last sweep covered; listener hits outside are dropped.
     scope: Arc<Mutex<HashSet<Ipv4Addr>>>,
-    gateways: Mutex<Vec<IpAddr>>,
-    dns: Mutex<Vec<Ipv4Addr>>,
+    /// Addresses that answered the last sweep.
+    answered: Mutex<HashSet<Ipv4Addr>>,
+    /// What the last look at this PC's adapters found.
+    adapters: Mutex<Vec<IfInfo>>,
+    /// The adapters the last sweep went through.
+    swept: Mutex<Vec<IfInfo>>,
     mdns: Option<ServiceDaemon>,
     tasks: Vec<JoinHandle<()>>,
 }
@@ -87,81 +139,105 @@ impl Scanner {
         let scanner = Scanner {
             names,
             scope,
-            gateways: Mutex::new(Vec::new()),
-            dns: Mutex::new(Vec::new()),
+            answered: Mutex::default(),
+            adapters: Mutex::default(),
+            swept: Mutex::default(),
             mdns,
             tasks,
         };
+        scanner.look_up().await;
         Ok((scanner, report_rx))
     }
 
-    /// DNS servers of the interfaces the last sweep covered.
+    /// DNS servers of the networks this PC was on at the last look.
     pub fn dns_servers(&self) -> Vec<Ipv4Addr> {
-        self.dns.lock().expect("dns lock").clone()
+        dns_servers(&lock(&self.adapters))
     }
 
-    /// Default gateways seen by the last sweep.
+    /// Default gateways of the networks this PC was on at the last look.
     pub fn gateways(&self) -> Vec<IpAddr> {
-        self.gateways.lock().expect("gateways lock").clone()
-    }
-
-    /// Full sweep of every selected interface's subnet.
-    pub async fn sweep(&self) -> ScanReport {
-        let at = Timestamp::now();
-        let ifs = tokio::task::spawn_blocking(interfaces)
-            .await
-            .ok()
-            .and_then(|r| {
-                r.map_err(|e| tracing::warn!(error = %e, "adapter list failed"))
-                    .ok()
-            })
-            .unwrap_or_default();
-        let selected = select_interfaces(&ifs);
-        *self.gateways.lock().expect("gateways lock") = selected
+        lock(&self.adapters)
             .iter()
             .filter_map(|i| i.gateway.map(IpAddr::V4))
-            .collect();
-        *self.dns.lock().expect("dns lock") = dns_servers(&selected);
+            .collect()
+    }
+
+    async fn look_up(&self) -> Vec<IfInfo> {
+        let now = tokio::task::spawn_blocking(connected)
+            .await
+            .unwrap_or_default();
+        lock(&self.adapters).clone_from(&now);
+        now
+    }
+
+    /// Looks at this PC's networks again. True on one that the last sweep did
+    /// not cover: this PC has just joined it.
+    pub async fn joined_network(&self) -> bool {
+        let now = self.look_up().await;
+        !now.is_empty() && now != *lock(&self.swept)
+    }
+
+    /// Full sweep of the subnet of every network this PC is on.
+    pub async fn sweep(&self) -> ScanReport {
+        let at = Timestamp::now();
+        let selected = self.look_up().await;
+        lock(&self.swept).clone_from(&selected);
         let neighbors = tokio::task::spawn_blocking(neighbor_table)
             .await
             .ok()
             .and_then(Result::ok)
             .unwrap_or_default();
         let me = std::env::var("COMPUTERNAME").ok();
+        let last = lock(&self.answered).clone();
+
+        let swept: Vec<_> = selected
+            .iter()
+            .flat_map(|i| i.ipv4.iter().map(move |net| (i, *net)))
+            .filter(|(_, net)| net.prefix < 31)
+            .collect();
+        // Set before the requests go out: what the listeners hear meanwhile
+        // may not be said again for a long time.
+        *lock(&self.scope) = swept
+            .iter()
+            .flat_map(|(_, net)| sweep_targets(*net).into_iter().chain([net.addr]))
+            .collect();
 
         let mut found: HashMap<Mac, Observation> = HashMap::new();
-        let mut scope = HashSet::new();
-        for iface in &selected {
-            for net in iface.ipv4.iter().copied().filter(|n| n.prefix < 31) {
-                let targets = sweep_targets(net);
-                scope.extend(targets.iter().copied());
-                scope.insert(net.addr);
-                for (ip, mac) in arp_sweep(targets, net.addr, ARP_CONCURRENCY).await {
-                    found.insert(
-                        mac,
-                        observation(mac, IpAddr::V4(ip), ObservationSource::Arp),
-                    );
-                }
-                // Only confirmed-reachable cache entries: stale ones would keep
-                // departed devices online forever.
-                for n in neighbors
-                    .iter()
-                    .filter(|n| n.reachable && n.if_index == iface.index && in_net(net, n.ip))
-                {
-                    found
-                        .entry(n.mac)
-                        .or_insert_with(|| observation(n.mac, n.ip, ObservationSource::Neighbor));
-                }
-                if let Some(mac) = iface.mac {
-                    let mut o =
-                        observation(mac, IpAddr::V4(net.addr), ObservationSource::SelfAdapter);
-                    o.hostname.clone_from(&me);
-                    o.type_hint = Some(DeviceType::Pc);
-                    found.insert(mac, o);
-                }
+        let mut answered = HashSet::new();
+        for (iface, net) in swept {
+            let (known, rest): (Vec<_>, Vec<_>) = sweep_targets(net)
+                .into_iter()
+                .partition(|ip| last.contains(ip));
+            let ask = move |ips| arp_sweep(ips, net.addr, ARP_CONCURRENCY);
+            let (known, new) = tokio::join!(ask_known(known, ask), ask(rest));
+            for (ip, mac) in known.into_iter().chain(new) {
+                answered.insert(ip);
+                found.insert(
+                    mac,
+                    observation(mac, IpAddr::V4(ip), ObservationSource::Arp),
+                );
+            }
+            // Only confirmed-reachable cache entries: stale ones would keep
+            // departed devices online forever.
+            for n in neighbors
+                .iter()
+                .filter(|n| n.reachable && n.if_index == iface.index && in_net(net, n.ip))
+            {
+                found
+                    .entry(n.mac)
+                    .or_insert_with(|| observation(n.mac, n.ip, ObservationSource::Neighbor));
+            }
+            if let Some(mac) = iface.mac {
+                let mut o = observation(mac, IpAddr::V4(net.addr), ObservationSource::SelfAdapter);
+                o.hostname.clone_from(&me);
+                o.type_hint = TypeGuess {
+                    device_type: DeviceType::Pc,
+                    source: TypeSource::Service,
+                };
+                found.insert(mac, o);
             }
         }
-        *self.scope.lock().expect("scope lock") = scope;
+        *lock(&self.answered) = answered;
         let mut observations: Vec<Observation> = found.into_values().collect();
         self.enrich(&mut observations).await;
         ScanReport {
@@ -171,28 +247,27 @@ impl Scanner {
         }
     }
 
-    /// Fills hostnames from the mDNS cache, then NetBIOS for the rest.
+    /// Fills in what the devices said, after asking those without a name for
+    /// their NetBIOS name.
     async fn enrich(&self, observations: &mut [Observation]) {
-        let ask: Vec<Ipv4Addr> = {
-            let names = self.names.lock().expect("names lock");
+        let ask: Vec<(Mac, Ipv4Addr)> = {
+            let names = lock(&self.names);
             let now = Instant::now();
+            let named = |o: &Observation| {
+                o.hostname.is_some() || names.known.get(&o.mac).is_some_and(|i| i.name().is_some())
+            };
+            let recently_missed = |o: &Observation| {
+                names
+                    .nbstat_miss
+                    .get(&o.mac)
+                    .is_some_and(|t| now.duration_since(*t) < NBSTAT_RETRY_AFTER)
+            };
             observations
-                .iter_mut()
-                .filter_map(|o| {
-                    if let Some((host, hint)) = names.by_ip.get(&o.ip) {
-                        if o.hostname.is_none() {
-                            o.hostname.clone_from(host);
-                        }
-                        o.type_hint = o.type_hint.or(*hint);
-                    }
-                    let recently_missed = names
-                        .nbstat_miss
-                        .get(&o.ip)
-                        .is_some_and(|t| now.duration_since(*t) < NBSTAT_RETRY_AFTER);
-                    match o.ip {
-                        IpAddr::V4(v4) if o.hostname.is_none() && !recently_missed => Some(v4),
-                        _ => None,
-                    }
+                .iter()
+                .filter(|o| !named(o) && !recently_missed(o))
+                .filter_map(|o| match o.ip {
+                    IpAddr::V4(v4) => Some((o.mac, v4)),
+                    IpAddr::V6(_) => None,
                 })
                 .collect()
         };
@@ -200,37 +275,67 @@ impl Scanner {
         let tasks: Vec<_> = ask
             .into_iter()
             .enumerate()
-            .map(|(i, ip)| {
+            .map(|(i, (mac, ip))| {
                 let permits = permits.clone();
                 tokio::spawn(async move {
                     let _p = permits.acquire_owned().await.ok()?;
-                    Some((ip, nbstat(ip, i as u16).await))
+                    Some((mac, nbstat(ip, i as u16).await))
                 })
             })
             .collect();
-        let mut names = HashMap::new();
+        let mut asked = Vec::new();
         for t in tasks {
-            if let Ok(Some((ip, info))) = t.await {
-                names.insert(IpAddr::V4(ip), info.and_then(|i| i.name));
+            if let Ok(Some((mac, info))) = t.await {
+                asked.push((mac, info.and_then(|i| i.name)));
             }
         }
-        let mut cache = self.names.lock().expect("names lock");
-        for (ip, name) in names {
+        let mut names = lock(&self.names);
+        for (mac, name) in asked {
             match name {
-                Some(n) => {
-                    cache.by_ip.entry(ip).or_default().0 = Some(n);
-                }
+                Some(n) => names
+                    .known
+                    .entry(mac)
+                    .or_default()
+                    .learn(Identity::host(&n)),
                 None => {
-                    cache.nbstat_miss.insert(ip, Instant::now());
+                    names.nbstat_miss.insert(mac, Instant::now());
                 }
             }
         }
-        for o in observations.iter_mut().filter(|o| o.hostname.is_none()) {
-            if let Some((host, _)) = cache.by_ip.get(&o.ip) {
-                o.hostname.clone_from(host);
+        for o in observations {
+            if let Some(known) = names.known.get(&o.mac) {
+                describe(o, known);
             }
         }
     }
+}
+
+/// Fills the gaps of a sighting with what its device said about itself.
+fn describe(o: &mut Observation, known: &Identity) {
+    if o.hostname.is_none() {
+        o.hostname = known.name().map(str::to_owned);
+    }
+    o.type_hint = o.type_hint.or(known.guess);
+}
+
+/// Asks the addresses that answered last time, and the silent ones again. One
+/// lost packet, or a phone saving power, must not mark a device as gone. This
+/// runs beside the much longer sweep of the other addresses, so it delays
+/// nothing.
+async fn ask_known<F: Future<Output = Vec<(Ipv4Addr, Mac)>>>(
+    mut silent: Vec<Ipv4Addr>,
+    ask: impl Fn(Vec<Ipv4Addr>) -> F,
+) -> Vec<(Ipv4Addr, Mac)> {
+    let mut hits = ask(silent.clone()).await;
+    for _ in 0..ARP_RETRIES {
+        silent.retain(|ip| !hits.iter().any(|(hit, _)| hit == ip));
+        if silent.is_empty() {
+            break;
+        }
+        tokio::time::sleep(ARP_RETRY_AFTER).await;
+        hits.extend(ask(silent.clone()).await);
+    }
+    hits
 }
 
 fn observation(mac: Mac, ip: IpAddr, source: ObservationSource) -> Observation {
@@ -239,7 +344,7 @@ fn observation(mac: Mac, ip: IpAddr, source: ObservationSource) -> Observation {
         ip,
         hostname: None,
         vendor: None,
-        type_hint: None,
+        type_hint: TypeGuess::UNKNOWN,
         source,
     }
 }
@@ -266,28 +371,17 @@ async fn batch_hits(
         while let Ok(Some(h)) = tokio::time::timeout_at(deadline, rx.recv()).await {
             hits.push(h);
         }
-        let hits = in_scope(hits, &scope.lock().expect("scope lock"));
+        let hits = in_scope(hits, &lock(&scope));
         if hits.is_empty() {
             continue;
         }
-        {
-            let mut n = names.lock().expect("names lock");
-            for h in &hits {
-                if h.hostname.is_some() || h.hint.is_some() {
-                    let e = n.by_ip.entry(h.ip).or_default();
-                    if h.hostname.is_some() {
-                        e.0.clone_from(&h.hostname);
-                    }
-                    e.1 = h.hint.or(e.1);
-                }
-            }
-        }
-        let observations = tokio::task::spawn_blocking(move || resolve_hits(hits))
+        let hits = tokio::task::spawn_blocking(move || resolve_hits(hits))
             .await
             .unwrap_or_default();
-        if observations.is_empty() {
+        if hits.is_empty() {
             continue;
         }
+        let observations = learn(&mut lock(&names), hits);
         let report = ScanReport {
             observations,
             complete_sweep: false,
@@ -308,29 +402,44 @@ fn in_scope(hits: Vec<Hit>, scope: &HashSet<Ipv4Addr>) -> Vec<Hit> {
         .collect()
 }
 
-/// Maps listener hits to MACs via the neighbor cache, or one ARP request.
-fn resolve_hits(hits: Vec<Hit>) -> Vec<Observation> {
+/// Finds the MAC of each listener hit in the neighbor cache, or with one ARP
+/// request.
+fn resolve_hits(hits: Vec<Hit>) -> Vec<(Mac, Hit)> {
     let neighbors = neighbor_table().unwrap_or_default();
-    let mut by_mac: HashMap<Mac, Observation> = HashMap::new();
-    for h in hits {
-        let mac = neighbors
-            .iter()
-            .find(|n| n.ip == h.ip)
-            .map(|n| n.mac)
-            .or_else(|| match h.ip {
-                IpAddr::V4(v4) => send_arp(v4, Ipv4Addr::UNSPECIFIED),
-                IpAddr::V6(_) => None,
+    let mut macs: HashMap<IpAddr, Option<Mac>> = HashMap::new();
+    hits.into_iter()
+        .filter_map(|h| {
+            let mac = *macs.entry(h.ip).or_insert_with(|| {
+                neighbors
+                    .iter()
+                    .find(|n| n.ip == h.ip)
+                    .map(|n| n.mac)
+                    .or_else(|| match h.ip {
+                        IpAddr::V4(v4) => send_arp(v4, Ipv4Addr::UNSPECIFIED),
+                        IpAddr::V6(_) => None,
+                    })
             });
-        let Some(mac) = mac else { continue };
-        let o = by_mac
-            .entry(mac)
+            Some((mac?, h))
+        })
+        .collect()
+}
+
+/// Remembers what the hits say; one sighting per device, with all that is
+/// known about it.
+fn learn(names: &mut Names, hits: Vec<(Mac, Hit)>) -> Vec<Observation> {
+    let mut seen: HashMap<Mac, Observation> = HashMap::new();
+    for (mac, h) in hits {
+        names.known.entry(mac).or_default().learn(h.identity);
+        seen.entry(mac)
             .or_insert_with(|| observation(mac, h.ip, h.source));
-        if o.hostname.is_none() {
-            o.hostname = h.hostname;
-        }
-        o.type_hint = o.type_hint.or(h.hint);
     }
-    by_mac.into_values().collect()
+    let mut out: Vec<Observation> = seen.into_values().collect();
+    for o in &mut out {
+        if let Some(known) = names.known.get(&o.mac) {
+            describe(o, known);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -340,10 +449,62 @@ mod tests {
     fn hit(ip: [u8; 4]) -> Hit {
         Hit {
             ip: IpAddr::V4(Ipv4Addr::from(ip)),
-            hostname: None,
-            hint: None,
+            identity: Identity::default(),
             source: ObservationSource::Ssdp,
         }
+    }
+
+    const MAC: Mac = Mac([0, 0x11, 0x22, 0x33, 0x44, 0x55]);
+
+    #[test]
+    fn names_stay_with_the_device_not_its_address() {
+        let mut names = Names::default();
+        let named = |ip, name| Hit {
+            identity: Identity::host(name),
+            ..hit(ip)
+        };
+        let other = Mac([0, 0x11, 0x22, 0x33, 0x44, 0x66]);
+        learn(&mut names, vec![(MAC, named([192, 168, 1, 5], "nas"))]);
+        // The address now belongs to another device, which has said nothing.
+        let seen = learn(&mut names, vec![(other, hit([192, 168, 1, 5]))]);
+        assert_eq!(seen[0].hostname, None);
+        let seen = learn(&mut names, vec![(MAC, hit([192, 168, 1, 9]))]);
+        assert_eq!(seen[0].hostname.as_deref(), Some("nas"));
+    }
+
+    #[test]
+    fn several_hits_of_one_device_are_one_sighting() {
+        let mut names = Names::default();
+        let ip = [192, 168, 1, 5];
+        let tv = Hit {
+            identity: crate::identity::from_service("_googlecast._tcp", "x", |k| {
+                (k == "fn").then_some("Bedroom TV")
+            }),
+            ..hit(ip)
+        };
+        let seen = learn(&mut names, vec![(MAC, hit(ip)), (MAC, tv)]);
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].hostname.as_deref(), Some("Bedroom TV"));
+        assert_eq!(seen[0].type_hint.device_type, DeviceType::Tv);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_devices_are_asked_again_before_they_count_as_gone() {
+        let [a, b, c] = [5, 6, 7].map(|n| Ipv4Addr::new(192, 168, 1, n));
+        let asked = Mutex::new(Vec::new());
+        let ask = |ips: Vec<Ipv4Addr>| {
+            let mut asked = lock(&asked);
+            asked.push(ips);
+            // `a` answers at once, `b` at the second try, `c` is really gone.
+            std::future::ready(match asked.len() {
+                1 => vec![(a, MAC)],
+                2 => vec![(b, MAC)],
+                _ => vec![],
+            })
+        };
+        let hits = ask_known(vec![a, b, c], ask).await;
+        assert_eq!(hits.iter().map(|h| h.0).collect::<Vec<_>>(), [a, b]);
+        assert_eq!(*lock(&asked), [vec![a, b, c], vec![b, c], vec![c]]);
     }
 
     #[test]

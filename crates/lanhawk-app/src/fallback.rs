@@ -2,7 +2,9 @@
 //! into memory. Nothing is saved, so edits are refused.
 
 use lanhawk_core::registry::MemoryRegistry;
-use lanhawk_core::{ByteCounts, Event, Settings, UsageSeries, UsageSummary};
+use lanhawk_core::{
+    ByteCounts, DataSource, DeviceId, Event, InternetUsage, Settings, UsageSeries, UsageSummary,
+};
 use lanhawk_ipc::{Command, Reply};
 use lanhawk_scan::{DiscoveryEngine, ScanReport};
 use std::net::IpAddr;
@@ -27,6 +29,11 @@ impl Fallback {
         }
     }
 
+    /// The app takes over from the service: what is there by now is no news.
+    pub fn start(&self) {
+        self.lock().start_baseline(true);
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, DiscoveryEngine<MemoryRegistry>> {
         self.engine.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -45,7 +52,9 @@ impl Fallback {
         Ok(match cmd {
             Command::ListDevices => Reply::Devices(self.lock().registry().devices()),
             Command::DevicePresence { .. } => Reply::Presence(vec![]),
-            Command::UnshownAlerts => Reply::Alerts(vec![]),
+            Command::WakeDevice { id } => self.wake(id)?,
+            Command::UnshownAlerts | Command::Alerts { .. } => Reply::Alerts(vec![]),
+            Command::Outages { .. } => Reply::Outages(vec![]),
             Command::MarkAlertsShown { .. } | Command::Subscribe => Reply::Ok,
             // Fallback samples are live only (pushed as events), never stored.
             Command::SamplesRange { .. } => Reply::Samples(vec![]),
@@ -69,12 +78,20 @@ impl Fallback {
             }
             Command::UsageApp { .. } | Command::DeviceUsage { .. } => Reply::UsagePoints(vec![]),
             Command::DeviceUsageSummary { .. } => Reply::DeviceUsage(vec![]),
+            Command::InternetUsage { .. } => Reply::InternetUsage(InternetUsage {
+                source: DataSource::ThisPc,
+                points: vec![],
+            }),
             // Router logins are the service's; without it there is no adapter.
             Command::RouterStatus => Reply::RouterStatus(Box::default()),
             Command::SetLabel { .. }
             | Command::SetPinned { .. }
             | Command::SetTrusted { .. }
             | Command::MergeDevices { .. }
+            | Command::SetDeviceType { .. }
+            | Command::ForgetDevice { .. }
+            | Command::DataPlan
+            | Command::SetDataUsed { .. }
             | Command::StartSpeedTest
             | Command::CancelSpeedTest
             | Command::SetSettings(_)
@@ -84,6 +101,17 @@ impl Fallback {
             | Command::DetectRouter
             | Command::ApplyUpdate { .. } => return Err(NEEDS_SERVICE.to_owned()),
         })
+    }
+
+    fn wake(&self, id: DeviceId) -> Result<Reply, String> {
+        let devices = self.lock().registry().devices();
+        let device = devices.iter().find(|d| d.id == id);
+        let device = device.ok_or("This device is not known in the live view.")?;
+        lanhawk_scan::win::wake(device.mac).map_err(|e| {
+            tracing::warn!(error = %e, "wake-up packet not sent");
+            "The wake-up signal could not be sent. Check this PC's network connection."
+        })?;
+        Ok(Reply::Ok)
     }
 }
 
@@ -100,7 +128,7 @@ mod tests {
                 ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)),
                 hostname: Some("printer".into()),
                 vendor: None,
-                type_hint: None,
+                type_hint: TypeGuess::UNKNOWN,
                 source: ObservationSource::Arp,
             }],
             complete_sweep: true,
@@ -119,6 +147,21 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].mac.to_string(), "da:00:00:00:00:07");
         assert!(list[0].online);
+    }
+
+    #[test]
+    fn devices_that_are_there_already_raise_no_alert() {
+        let f = Fallback::new();
+        let alerts = |mac| {
+            let events = f.apply(&report(mac), vec![]);
+            events.iter().any(|e| matches!(e, Event::Alert(_)))
+        };
+        f.start();
+        assert!(!alerts("da:00:00:00:00:07"));
+        assert!(alerts("da:00:00:00:00:08"));
+        // The service ran in between and has reported this one.
+        f.start();
+        assert!(!alerts("da:00:00:00:00:09"));
     }
 
     #[test]
@@ -216,9 +259,37 @@ mod tests {
             Command::StartSpeedTest,
             Command::CancelSpeedTest,
             Command::SetSettings(Settings::default()),
+            Command::DataPlan,
+            Command::SetDataUsed { used: Some(1) },
         ] {
             assert_eq!(f.handle(cmd), Err(NEEDS_SERVICE.to_owned()));
         }
+    }
+
+    #[test]
+    fn fallback_has_no_history() {
+        let f = Fallback::new();
+        let (from, to) = (Timestamp(0), Timestamp(60_000));
+        assert_eq!(
+            f.handle(Command::Alerts { from, to }),
+            Ok(Reply::Alerts(vec![]))
+        );
+        assert_eq!(
+            f.handle(Command::Outages { from, to }),
+            Ok(Reply::Outages(vec![]))
+        );
+        let Ok(Reply::InternetUsage(u)) = f.handle(Command::InternetUsage {
+            range: UsageRange::Month,
+        }) else {
+            panic!("expected internet usage")
+        };
+        assert!(u.points.is_empty());
+    }
+
+    #[test]
+    fn fallback_cannot_wake_an_unknown_device() {
+        let f = Fallback::new();
+        assert!(f.handle(Command::WakeDevice { id: DeviceId(7) }).is_err());
     }
 
     #[test]
@@ -233,6 +304,11 @@ mod tests {
             },
             Command::SetPinned { id, pinned: true },
             Command::SetTrusted { id, trusted: true },
+            Command::SetDeviceType {
+                id,
+                device_type: Some(DeviceType::Tv),
+            },
+            Command::ForgetDevice { id },
             Command::MergeDevices {
                 from: id,
                 into: DeviceId(2),

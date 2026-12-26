@@ -1,58 +1,103 @@
-import { useId, useState } from "react";
-import { Copy } from "lucide-react";
+import { useEffect, useId, useState } from "react";
+import { TriangleAlert } from "lucide-react";
 import { api, errorText } from "../api";
-import type { AdapterKind, RouterCredentials, SnmpAuth } from "../types";
+import { guessKind, ROUTER_KINDS, type RouterKind } from "../routerKinds";
+import type { RouterCredentials, RouterStatus, SnmpAuth } from "../types";
+import { Button } from "./Button";
+import { CopyButton } from "./CopyButton";
+import { field } from "./Page";
 import { Segmented } from "./Segmented";
 
-type Method = "ssh_password" | "ssh_key" | "snmp_community" | "snmp_user";
-
-const METHODS = [
-  { id: "ssh_password", label: "OpenWrt password" },
-  { id: "ssh_key", label: "OpenWrt key" },
-  { id: "snmp_community", label: "SNMP" },
-  { id: "snmp_user", label: "SNMPv3" },
+const SSH_WITH = [
+  { id: "password", label: "Password" },
+  { id: "key", label: "Key" },
 ] as const;
 
-const field =
-  "rounded-lg border border-line bg-surface-2 px-3 py-2 text-sm select-text disabled:opacity-60";
+const SNMP_VERSIONS = [
+  { id: "v3", label: "Version 3" },
+  { id: "v2c", label: "Version 2c" },
+] as const;
 
-/** Login for the router. The helper stores it encrypted and never returns it. */
-export function RouterLogin({ suggested, onSaved }: { suggested: AdapterKind; onSaved: () => void }) {
+const SSH_PORT = "22";
+/** The RouterOS API with and without encryption. */
+const API_PORT = { tls: "8729", plain: "8728" } as const;
+
+/** Asks which router it is, then for its login. */
+export function RouterLogin({ router, onSaved }: { router: RouterStatus; onSaved: () => void }) {
   const id = useId();
-  const [method, setMethod] = useState<Method>(suggested === "snmp" ? "snmp_community" : "ssh_password");
-  const [username, setUsername] = useState("root");
-  const [port, setPort] = useState("22");
+  const [kind, setKind] = useState<RouterKind | null>(() => guessKind(router));
+  return (
+    <div className="flex flex-col gap-4 text-sm">
+      <div className="flex flex-col gap-1 self-start">
+        <label htmlFor={id} className="text-muted">
+          Your router
+        </label>
+        <select
+          id={id}
+          value={kind?.id ?? ""}
+          onChange={(e) => setKind(ROUTER_KINDS.find((k) => k.id === e.target.value) ?? null)}
+          className={field}
+        >
+          <option value="" disabled>
+            Choose…
+          </option>
+          {ROUTER_KINDS.map((k) => (
+            <option key={k.id} value={k.id}>
+              {k.label}
+            </option>
+          ))}
+        </select>
+      </div>
+      {kind ? (
+        <LoginForm key={kind.id} kind={kind} plainPage={router.admin_page === "http"} onSaved={onSaved} />
+      ) : (
+        <p className="max-w-prose text-muted">
+          Is yours not in the list? Then it needs no login: Lanhawk uses what the router tells every device at
+          home, and what this PC sees by itself.
+        </p>
+      )}
+    </div>
+  );
+}
+
+/** The helper stores the login encrypted and never sends it back. */
+function LoginForm({ kind, plainPage, onSaved }: { kind: RouterKind; plainPage: boolean; onSaved: () => void }) {
+  const { form } = kind;
+  const [username, setUsername] = useState(kind.user);
   const [password, setPassword] = useState("");
-  const [privacy, setPrivacy] = useState("");
+  const [sshWith, setSshWith] = useState<"password" | "key">("password");
+  const [snmp, setSnmp] = useState<"v3" | "v2c">("v3");
   const [auth, setAuth] = useState<SnmpAuth>("sha256");
+  const [privacy, setPrivacy] = useState("");
+  const [tls, setTls] = useState(true);
+  const [port, setPort] = useState<string>(form === "mikrotik" ? API_PORT.tls : SSH_PORT);
   const [key, setKey] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const ssh = method === "ssh_password" || method === "ssh_key";
+  const byKey = form === "ssh" && sshWith === "key";
+  const community = form === "snmp" && snmp === "v2c";
+  const readable = (form === "mikrotik" && !tls) || (form === "zte" && plainPage);
 
-  const pick = (m: Method) => {
-    setMethod(m);
-    setError(null);
-    setPassword("");
-    setPrivacy("");
-    setUsername(m === "snmp_user" ? "" : "root");
-    if (m === "ssh_key" && !key) {
-      api.generateRouterKey().then(setKey, (e: unknown) => setError(errorText(e)));
-    }
-  };
+  useEffect(() => {
+    if (byKey && !key) api.generateRouterKey().then(setKey, (e: unknown) => setError(errorText(e)));
+  }, [byKey, key]);
 
   const credentials = (): RouterCredentials => {
-    switch (method) {
-      case "ssh_password":
-        return { type: method, data: { username, password, port: Number(port) } };
-      case "ssh_key":
-        return { type: method, data: { username, port: Number(port) } };
-      case "snmp_community":
-        return { type: method, data: { community: password } };
-      case "snmp_user":
-        return { type: method, data: { username, auth, password, privacy: privacy || null } };
+    switch (form) {
+      case "ssh":
+        return byKey
+          ? { type: "ssh_key", data: { username, port: Number(port) } }
+          : { type: "ssh_password", data: { username, password, port: Number(port) } };
+      case "mikrotik":
+        return { type: form, data: { username, password, port: Number(port), tls } };
+      case "fritzbox":
+      case "zte":
+        return { type: form, data: { username, password } };
+      case "snmp":
+        return community
+          ? { type: "snmp_community", data: { community: password } }
+          : { type: "snmp_user", data: { username, auth, password, privacy: privacy || null } };
     }
   };
 
@@ -72,77 +117,76 @@ export function RouterLogin({ suggested, onSaved }: { suggested: AdapterKind; on
     }
   };
 
-  const copy = async () => {
-    if (!key) return;
-    try {
-      await navigator.clipboard.writeText(key);
-      setCopied(true);
-    } catch {
-      setError("Could not copy. Select the key and press Ctrl+C.");
-    }
-  };
-
   return (
     <form onSubmit={(e) => void save(e)} className="flex flex-col gap-4">
-      <div className="self-start">
-        <Segmented label="Login type" options={METHODS} value={method} onChange={pick} />
+      <div className="max-w-prose">
+        <p>What the login adds: {kind.adds}</p>
+        {kind.steps.length === 1 ? (
+          <p className="mt-2 text-muted">{kind.steps[0]}</p>
+        ) : (
+          <ol className="mt-2 list-decimal space-y-1 pl-5 text-muted">
+            {kind.steps.map((s) => (
+              <li key={s}>{s}</li>
+            ))}
+          </ol>
+        )}
       </div>
-      {method === "ssh_key" && (
-        <div className="flex flex-col gap-2 text-sm">
-          <p className="text-muted">
-            Add this public key on the router under System, Administration, SSH-Keys. The private part
-            stays with Lanhawk's service.
+      {form === "ssh" && (
+        <div className="self-start">
+          <Segmented label="Sign in with" options={SSH_WITH} value={sshWith} onChange={setSshWith} />
+        </div>
+      )}
+      {form === "snmp" && (
+        <div className="self-start">
+          <Segmented label="SNMP version" options={SNMP_VERSIONS} value={snmp} onChange={setSnmp} />
+        </div>
+      )}
+      {byKey && (
+        <div className="flex flex-col gap-2">
+          <p className="max-w-prose text-muted">
+            Add this public key on the router's page under {kind.keys}. The private part stays with Lanhawk's
+            service.
           </p>
-          <div className="flex items-start gap-2">
-            <code className="max-h-24 flex-1 overflow-auto rounded-lg bg-surface-2 p-3 text-xs break-all select-text">
+          <div className="flex items-start gap-2 rounded-lg bg-surface-2 p-3">
+            <code className="max-h-24 flex-1 overflow-auto text-xs break-all select-text">
               {key ?? "Creating a key…"}
             </code>
-            <button
-              type="button"
-              disabled={!key}
-              onClick={() => void copy()}
-              className="flex items-center gap-2 rounded-lg border border-line px-3 py-2 hover:bg-surface-2 disabled:opacity-60"
-            >
-              <Copy className="size-4" aria-hidden />
-              <span aria-live="polite">{copied ? "Copied" : "Copy"}</span>
-            </button>
+            {key && <CopyButton text={key} what="key" />}
           </div>
         </div>
       )}
-      <div className="flex flex-wrap gap-3">
-        {method !== "snmp_community" && (
-          <Field id={`${id}-user`} label="User name">
+      <div className="flex flex-wrap items-start gap-3">
+        {!community && (
+          <Field label={form === "fritzbox" ? "User name, if the box asks for one" : "User name"}>
             <input
-              id={`${id}-user`}
               className={field}
               value={username}
               maxLength={64}
-              required
+              required={form !== "fritzbox"}
               autoComplete="off"
               spellCheck={false}
               onChange={(e) => setUsername(e.target.value)}
             />
           </Field>
         )}
-        {method !== "ssh_key" && (
-          <Field id={`${id}-pass`} label={method === "snmp_community" ? "Community" : "Password"}>
+        {!byKey && (
+          <Field label={community ? "Community name" : "Password"}>
             <input
-              id={`${id}-pass`}
               type="password"
               className={field}
               value={password}
               maxLength={256}
-              minLength={method === "snmp_user" ? 8 : undefined}
-              required={!ssh}
+              minLength={form === "snmp" && !community ? 8 : undefined}
+              // OpenWrt and RouterOS ship without a password.
+              required={form !== "ssh" && form !== "mikrotik"}
               autoComplete="off"
               onChange={(e) => setPassword(e.target.value)}
             />
           </Field>
         )}
-        {ssh && (
-          <Field id={`${id}-port`} label="SSH port">
+        {(form === "ssh" || form === "mikrotik") && (
+          <Field label="Port">
             <input
-              id={`${id}-port`}
               type="number"
               min={1}
               max={65535}
@@ -153,22 +197,16 @@ export function RouterLogin({ suggested, onSaved }: { suggested: AdapterKind; on
             />
           </Field>
         )}
-        {method === "snmp_user" && (
+        {form === "snmp" && !community && (
           <>
-            <Field id={`${id}-auth`} label="Authentication">
-              <select
-                id={`${id}-auth`}
-                className={field}
-                value={auth}
-                onChange={(e) => setAuth(e.target.value as SnmpAuth)}
-              >
+            <Field label="Authentication">
+              <select className={field} value={auth} onChange={(e) => setAuth(e.target.value as SnmpAuth)}>
                 <option value="sha256">SHA-256</option>
                 <option value="sha1">SHA-1</option>
               </select>
             </Field>
-            <Field id={`${id}-priv`} label="Privacy password (AES-128), if used">
+            <Field label="Privacy password (AES-128), if used">
               <input
-                id={`${id}-priv`}
                 type="password"
                 className={field}
                 value={privacy}
@@ -181,29 +219,48 @@ export function RouterLogin({ suggested, onSaved }: { suggested: AdapterKind; on
           </>
         )}
       </div>
+      {form === "mikrotik" && (
+        <label className="flex items-center gap-2 self-start">
+          <input
+            type="checkbox"
+            checked={tls}
+            onChange={(e) => {
+              setTls(e.target.checked);
+              setPort(e.target.checked ? API_PORT.tls : API_PORT.plain);
+            }}
+            className="size-4 accent-accent"
+          />
+          Encrypted (api-ssl)
+        </label>
+      )}
+      {readable && (
+        <p className="flex max-w-prose items-start gap-2 text-warn">
+          <TriangleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />
+          {form === "mikrotik"
+            ? "Without encryption, others on your network could read this password. Use a user that may only read."
+            : "This router's page is not encrypted, so others on your network could take over the login."}
+        </p>
+      )}
       {error && (
-        <p role="alert" className="text-sm text-bad">
+        <p role="alert" className="text-bad">
           {error}
         </p>
       )}
-      <button
-        type="submit"
-        disabled={busy || (method === "ssh_key" && !key)}
-        className="self-start rounded-lg bg-accent/10 px-4 py-2 text-sm font-medium text-accent hover:bg-accent/15 disabled:opacity-60"
-      >
-        {busy ? "Saving…" : "Save and connect"}
-      </button>
+      <div className="flex flex-wrap items-center gap-3">
+        <Button type="submit" look="primary" disabled={busy || (byKey && !key)}>
+          {busy ? "Saving…" : "Save and connect"}
+        </Button>
+        <p className="text-muted">Stored encrypted on this PC, and used only for this router.</p>
+      </div>
     </form>
   );
 }
 
-function Field({ id, label, children }: { id: string; label: string; children: React.ReactNode }) {
+function Field({ label, children }: { label: string; children: React.ReactNode }) {
   return (
-    <div className="flex flex-col gap-1 text-sm">
-      <label htmlFor={id} className="text-muted">
-        {label}
-      </label>
+    <label className="flex flex-col gap-1">
+      <span className="text-muted">{label}</span>
       {children}
-    </div>
+    </label>
   );
 }

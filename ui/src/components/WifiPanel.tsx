@@ -1,10 +1,23 @@
-import { useState, type KeyboardEvent } from "react";
+import { useState } from "react";
 import { MapPin, Wifi, WifiOff } from "lucide-react";
 import { api, errorText } from "../api";
-import type { Band, ChannelLoad, WifiLink, WifiNetwork, WifiSnapshot } from "../types";
+import type { Band, WifiLink, WifiSecurity, WifiSnapshot } from "../types";
 import { useWifi } from "../wifi";
+import { Button } from "./Button";
+import { card } from "./Page";
+import { Segmented } from "./Segmented";
 
 const BANDS: readonly Band[] = ["2.4", "5", "6"];
+
+const SECURITY: Record<WifiSecurity, string> = {
+  open: "None",
+  enhanced_open: "Encrypted, no password",
+  wep: "WEP",
+  wpa: "WPA",
+  wpa2: "WPA2",
+  wpa3: "WPA3",
+  unknown: "—",
+};
 
 /** 1 to 4 bars from signal strength. */
 export function signalBars(dbm: number): number {
@@ -12,17 +25,6 @@ export function signalBars(dbm: number): number {
   if (dbm >= -67) return 3;
   if (dbm >= -75) return 2;
   return 1;
-}
-
-/** Channel with the fewest overlapping networks: 1, 6 or 11 on 2.4 GHz. */
-export function leastCrowded(band: Band, loads: ChannelLoad[], nearby: WifiNetwork[]): number | null {
-  if (band === "2.4") {
-    const on = nearby.filter((n) => n.band === "2.4");
-    const score = (c: number) => on.filter((n) => Math.abs(n.channel - c) <= 4).length;
-    return [1, 6, 11].reduce((best, c) => (score(c) < score(best) ? c : best));
-  }
-  if (loads.length === 0) return null;
-  return loads.reduce((best, l) => (l.overlapping < best.overlapping ? l : best)).channel;
 }
 
 function Bars({ dbm }: { dbm: number }) {
@@ -46,6 +48,7 @@ function LinkDetails({ link }: { link: WifiLink }) {
     ["Channel", link.channel?.toString() ?? "—"],
     ["Link speed", link.rx_mbps !== null ? `${link.rx_mbps} / ${link.tx_mbps ?? "—"} Mbps` : "—"],
     ["Standard", link.phy],
+    ["Security", SECURITY[link.security]],
   ];
   return (
     <div>
@@ -58,7 +61,7 @@ function LinkDetails({ link }: { link: WifiLink }) {
           <span className="sr-only">, {signalBars(link.signal_dbm)} of 4 bars</span>
         </span>
       </div>
-      <dl className="mt-3 grid grid-cols-2 gap-x-6 gap-y-1 text-sm sm:grid-cols-4">
+      <dl className="mt-3 grid grid-cols-2 gap-x-6 gap-y-1 text-sm sm:grid-cols-5">
         {rows.map(([k, v]) => (
           <div key={k}>
             <dt className="text-muted">{k}</dt>
@@ -70,92 +73,64 @@ function LinkDetails({ link }: { link: WifiLink }) {
   );
 }
 
+/** What the user can do about a busy channel. */
+function channelAdvice(band: Band, current: number | null, best: number | undefined): string | null {
+  if (best === undefined) return null;
+  if (current === null) return `The least crowded channel is ${best}.`;
+  if (current === best) return `You are on channel ${current}. No other channel is less crowded.`;
+  // Routers do not offer every channel of these bands, and some differ by country.
+  const where = band === "2.4" ? "on the router's page" : "on the router's page, if it offers it";
+  return `You are on channel ${current}. Channel ${best} is less crowded: choose it ${where}.`;
+}
+
 function Congestion({ snap }: { snap: WifiSnapshot }) {
   const bands = BANDS.filter((b) => snap.congestion.some((l) => l.band === b));
   const [picked, setPicked] = useState<Band | null>(null);
   const linkBand = snap.link?.band ?? null;
-  const band =
-    picked && bands.includes(picked)
-      ? picked
-      : linkBand && bands.includes(linkBand)
-        ? linkBand
-        : bands[0];
-
+  const band = [picked, linkBand, bands[0]].find((b) => b && bands.includes(b));
   if (!band) return <p className="mt-4 text-sm text-muted">No nearby networks found yet.</p>;
 
   const loads = snap.congestion.filter((l) => l.band === band);
-  const max = Math.max(1, ...loads.map((l) => l.overlapping));
+  const max = Math.max(1, ...loads.map((l) => l.others));
   const current = linkBand === band ? (snap.link?.channel ?? null) : null;
-  const best = leastCrowded(band, loads, snap.nearby);
-  const here = current !== null ? loads.find((l) => l.channel === current) : undefined;
-  const summary =
-    (here
-      ? `Channel ${here.channel}: ${here.overlapping} ${here.overlapping === 1 ? "network overlaps" : "networks overlap"}. `
-      : "") +
-    (best !== null ? `Least crowded: ${best}.` : "");
-
-  const onKey = (e: KeyboardEvent) => {
-    const i = bands.indexOf(band);
-    const step = e.key === "ArrowRight" ? 1 : e.key === "ArrowLeft" ? -1 : 0;
-    if (step === 0) return;
-    e.preventDefault();
-    const next = bands[(i + step + bands.length) % bands.length]!;
-    setPicked(next);
-    document.getElementById(`wifi-tab-${next}`)?.focus();
-  };
-
+  const best = snap.best[band];
   return (
     <div className="mt-5">
-      <div className="flex items-center justify-between">
-        <h3 className="text-sm font-medium">Channel congestion</h3>
-        <div
-          role="tablist"
-          aria-label="Band"
-          className="flex rounded-lg bg-surface-2 p-0.5 text-sm"
-          onKeyDown={onKey}
-        >
-          {bands.map((b) => (
-            <button
-              key={b}
-              id={`wifi-tab-${b}`}
-              type="button"
-              role="tab"
-              aria-selected={b === band}
-              aria-controls="wifi-congestion"
-              tabIndex={b === band ? 0 : -1}
-              onClick={() => setPicked(b)}
-              className={`rounded-md px-3 py-1 ${b === band ? "bg-surface text-fg shadow-sm" : "text-muted hover:text-fg"}`}
-            >
-              {b} GHz
-            </button>
-          ))}
-        </div>
+      <div className="flex items-center justify-between gap-4">
+        <h3 className="text-sm font-medium">Networks of others by channel</h3>
+        <Segmented
+          label="Band"
+          options={bands.map((b) => ({ id: b, label: `${b} GHz` }))}
+          value={band}
+          onChange={setPicked}
+        />
       </div>
-      <div id="wifi-congestion" role="tabpanel" aria-labelledby={`wifi-tab-${band}`}>
-        <div className="mt-3 flex h-28 items-end gap-1" aria-hidden>
-          {loads.map((l) => (
-            <div key={l.channel} className="flex min-w-6 flex-1 flex-col items-center gap-1">
-              <span className="text-[10px] text-muted tabular-nums">{l.overlapping}</span>
-              <div
-                className={`w-full rounded-t ${l.channel === current ? "bg-accent" : "bg-muted/40"}`}
-                style={{ height: `${(l.overlapping / max) * 72}px` }}
-                title={`Channel ${l.channel}: ${l.networks} on channel, ${l.overlapping} overlapping, strongest ${l.strongest_dbm} dBm`}
-              />
+      <ul className="mt-3 flex h-28 items-end gap-1">
+        {loads.map((l) => {
+          const tone = l.channel === current ? "text-accent" : "text-muted";
+          return (
+            <li
+              key={l.channel}
+              className="flex min-w-6 flex-1 flex-col items-center gap-1 text-[11px] tabular-nums"
+              title={`Channel ${l.channel}: ${l.others} other networks share its air time, the strongest at ${l.strongest_dbm} dBm`}
+            >
+              <span className="text-muted">
+                {l.others}
+                <span className="sr-only"> other networks on channel {l.channel}</span>
+              </span>
               <span
-                className={`text-[10px] tabular-nums ${l.channel === current ? "text-accent" : "text-muted"}`}
-              >
+                className={`w-full rounded-t forced-color-adjust-none ${l.channel === current ? "bg-accent" : "bg-muted/60"}`}
+                style={{ height: `${(l.others / max) * 72}px` }}
+                aria-hidden
+              />
+              <span className={tone} aria-hidden>
                 {l.channel}
               </span>
-            </div>
-          ))}
-        </div>
-        <p className="sr-only">{summary}</p>
-        {best !== null && (
-          <p className="mt-2 text-xs text-muted" aria-hidden>
-            Least crowded channel: {best}
-          </p>
-        )}
-      </div>
+            </li>
+          );
+        })}
+      </ul>
+      <p className="mt-2 text-sm text-muted">{channelAdvice(band, current, best)}</p>
     </div>
   );
 }
@@ -177,13 +152,9 @@ function LocationDenied() {
           permission. Lanhawk uses it only to read Wi-Fi details; your location is never stored or
           sent.
         </p>
-        <button
-          type="button"
-          onClick={() => void open()}
-          className="mt-3 rounded-lg border border-line bg-surface-2 px-3 py-1.5 text-sm font-medium hover:border-accent"
-        >
+        <Button onClick={() => void open()} className="mt-3">
           Open location settings
-        </button>
+        </Button>
         {error && <p className="mt-2 text-sm text-bad">{error}</p>}
       </div>
     </div>
@@ -223,7 +194,7 @@ export function WifiPanel() {
       </>
     );
   return (
-    <section aria-labelledby="wifi-title" className="rounded-card border border-line bg-surface p-5">
+    <section aria-labelledby="wifi-title" className={card}>
       <h2 id="wifi-title" className="mb-3 font-medium">
         Wi-Fi
       </h2>

@@ -3,72 +3,42 @@
 
 import { useSyncExternalStore } from "react";
 import { api, onLanEvent, onResync } from "./api";
-import type { SpeedPhase, SpeedTest } from "./types";
-
-export type SpeedRunState =
-  | { type: "idle" }
-  | {
-      type: "running";
-      run: number;
-      phase: SpeedPhase;
-      fraction: number;
-      current_bps: number | null;
-      latency_ms: number | null;
-    }
-  | { type: "finished"; result: SpeedTest }
-  | { type: "failed"; reason: string }
-  | { type: "cancelled" };
+import { shared } from "./shared";
+import { accepted, afterEvent, afterResync, type SpeedRunState } from "./speedRun";
+import type { SpeedTest } from "./types";
 
 const HISTORY_LIMIT = 100;
 
 let run: SpeedRunState = { type: "idle" };
-let history: SpeedTest[] = [];
 const listeners = new Set<() => void>();
 let started = false;
-let fetchSeq = 0;
 
-function changed() {
+function set(next: SpeedRunState) {
+  if (next === run) return;
+  run = next;
   for (const l of listeners) l();
-}
-
-async function refetch() {
-  const seq = ++fetchSeq;
-  try {
-    const list = await api.speedTests(HISTORY_LIMIT);
-    if (seq !== fetchSeq) return;
-    history = list;
-    changed();
-  } catch (e) {
-    console.error("speed_tests failed", e);
-  }
 }
 
 function start() {
   if (started) return;
   started = true;
-  void onLanEvent((e) => {
-    if (e.type === "speed_test_progress") {
-      // Also covers a scheduled run that started while the page is open.
-      run = { type: "running", ...e.data };
-      changed();
-    } else if (e.type === "speed_test_done") {
-      const o = e.data;
-      if (o.type === "finished") {
-        run = { type: "finished", result: o.data.result };
-        if (!history.some((t) => t.id === o.data.result.id)) {
-          history = [o.data.result, ...history].slice(0, HISTORY_LIMIT);
-        }
-      } else if (o.type === "failed") {
-        run = { type: "failed", reason: o.data.reason };
-      } else {
-        run = { type: "cancelled" };
-      }
-      changed();
-    }
-  });
-  void onResync(() => void refetch());
-  void refetch();
+  // Also covers a scheduled run that started while the page is open.
+  void onLanEvent((e) => set(afterEvent(run, e)));
+  void onResync(() => set(afterResync(run)));
 }
+
+const history = shared<SpeedTest[]>(
+  () => api.speedTests(HISTORY_LIMIT),
+  (s) => {
+    void onLanEvent((e) => {
+      if (e.type !== "speed_test_done" || e.data.type !== "finished") return;
+      const { result } = e.data.data;
+      s.update((list) =>
+        list.some((t) => t.id === result.id) ? list : [result, ...list].slice(0, HISTORY_LIMIT),
+      );
+    });
+  },
+);
 
 function subscribe(cb: () => void): () => void {
   start();
@@ -78,25 +48,17 @@ function subscribe(cb: () => void): () => void {
 
 /** Marks a run as started before its first progress event arrives. */
 export function markStarted(id: number) {
-  run = {
-    type: "running",
-    run: id,
-    phase: "latency",
-    fraction: 0,
-    current_bps: null,
-    latency_ms: null,
-  };
-  changed();
+  set(accepted(run, id));
 }
 
 export function useSpeedRun(): SpeedRunState {
   return useSyncExternalStore(subscribe, () => run);
 }
 
+const NO_TESTS: SpeedTest[] = [];
+
 /** Newest first. */
-export function useSpeedHistory(): SpeedTest[] {
-  return useSyncExternalStore(subscribe, () => history);
-}
+export const useSpeedHistory = (): SpeedTest[] => history.useValue() ?? NO_TESTS;
 
 export const gradeLabel: Record<SpeedTest["grade"], string> = {
   a_plus: "A+",

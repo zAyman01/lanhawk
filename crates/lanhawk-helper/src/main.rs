@@ -7,9 +7,11 @@
 //!   lanhawk-helper install | repair [--user-sid SID]   (elevated)
 //!   lanhawk-helper uninstall                           (elevated)
 
+mod engine;
 mod handlers;
 mod metrics;
 mod paths;
+mod plan;
 #[cfg(windows)]
 mod router;
 #[cfg(windows)]
@@ -122,6 +124,8 @@ fn init_logging(
         }
         None => (None, None),
     };
+    // Panics go to stderr by default, which a service does not have.
+    std::panic::set_hook(Box::new(|p| tracing::error!("{p}")));
     let stderr = console.then(|| fmt::layer().with_writer(std::io::stderr));
     let _ = tracing_subscriber::registry()
         .with(filter)

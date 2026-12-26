@@ -1,6 +1,6 @@
 //! Speed tests in the helper: one at a time, on demand or on schedule.
 
-use crate::handlers::SharedEngine;
+use crate::engine::{SharedEngine, with_engine};
 use lanhawk_core::{
     Event, Settings, SpeedTest, SpeedTestOutcome, SpeedTrigger, Timestamp, bufferbloat_grade,
 };
@@ -139,23 +139,10 @@ impl<S: SpeedTestServer> SpeedControl<S> {
     }
 
     async fn save(&self, test: SpeedTest) -> Option<SpeedTest> {
-        let engine = self.engine.clone();
-        let r = tokio::task::spawn_blocking(move || {
-            let mut eng = engine.lock().unwrap_or_else(|p| p.into_inner());
+        with_engine(&self.engine, "saving a speed test", move |eng| {
             eng.registry_mut().insert_speed_test(&test)
         })
-        .await;
-        match r {
-            Ok(Ok(t)) => Some(t),
-            Ok(Err(e)) => {
-                tracing::error!(error = %e, "saving speed test failed");
-                None
-            }
-            Err(e) => {
-                tracing::error!(error = %e, "speed test save task panicked");
-                None
-            }
-        }
+        .await
     }
 }
 
@@ -181,21 +168,15 @@ pub async fn run_schedule(
                 if every.is_none() || control.is_running() {
                     continue;
                 }
-                let eng = engine.clone();
-                let last = tokio::task::spawn_blocking(move || {
-                    eng.lock().unwrap_or_else(|p| p.into_inner()).registry().last_speed_test_at()
-                })
-                .await;
-                match last {
-                    Ok(Ok(last)) if schedule_due(latest(last, last_attempt), every, Timestamp::now()) => {
-                        match control.start(SpeedTrigger::Scheduled) {
-                            Ok(_) => last_attempt = Some(Timestamp::now()),
-                            Err(e) => tracing::debug!(error = %e, "scheduled speed test not started"),
-                        }
+                let last = with_engine(&engine, "reading the last speed test", |eng| {
+                    eng.registry().last_speed_test_at()
+                });
+                let Some(last) = last.await else { continue };
+                if schedule_due(latest(last, last_attempt), every, Timestamp::now()) {
+                    match control.start(SpeedTrigger::Scheduled) {
+                        Ok(_) => last_attempt = Some(Timestamp::now()),
+                        Err(e) => tracing::debug!(error = %e, "scheduled speed test not started"),
                     }
-                    Ok(Ok(_)) => {}
-                    Ok(Err(e)) => tracing::error!(error = %e, "reading last speed test failed"),
-                    Err(e) => tracing::error!(error = %e, "schedule task panicked"),
                 }
             }
             _ = shutdown.changed() => {

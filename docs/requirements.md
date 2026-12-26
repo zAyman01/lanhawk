@@ -20,6 +20,14 @@ Lanhawk is a Rust desktop app that manages the user's network. It sees all devic
 | R8 | Show device usage by day and by app, as accurately as possible |
 | R9 | Highly good-looking GUI with animations and clean transitions |
 
+Added on 2026-12-23, after v0.1.0:
+
+| ID | Requirement |
+|---|---|
+| R10 | Work with most routers |
+| R11 | More features, in an app that is complete, user friendly, fast, accurate and secure |
+| R12 | A better, more creative icon |
+
 ## 3. Decisions
 
 | ID | Topic | Decision |
@@ -43,29 +51,42 @@ Lanhawk is a Rust desktop app that manages the user's network. It sees all devic
 | D17 | Installer | NSIS, per-machine install (required for the service). |
 | D18 | No telemetry in v0.1 | There is no backend to send it to. Revisit if a backend ever exists. |
 
+Decided by the builder for R10 to R12; the owner has not reviewed them:
+
+| ID | Topic | Decision |
+|---|---|---|
+| D19 | Which routers get a login | Those whose protocol is documented, or could be confirmed on the device itself: SSH firmwares, FRITZ!Box, MikroTik, ZTE. Other brands get SNMP and UPnP where they have them, because a guessed protocol would show wrong numbers. |
+| D20 | What needs no alert (extends D15) | This PC is trusted from the start. The devices found by the very first scan raise no alerts, since all of them are new. The router is not trusted by itself: a stranger that takes over its address has to raise an alert. |
+| D21 | Data plan | Measured with the router's own counter where it has one, else with this PC's traffic, and the UI says which. The user can enter the provider's figure at any time. |
+| D22 | Security page | Read-only checks of facts Lanhawk already has. It never scans ports or tries passwords, and says when a check could not be done. |
+
 ## 4. Functional requirements
 
 ### 4.1 Discovery and devices
 - FR-1 Discover devices on the local subnet (ARP sweep, OS neighbor table, mDNS, SSDP, NetBIOS name query) and show a live connected-device list. (R3, R7)
 - FR-2 Per device: name, IP, MAC, vendor, type guess, online state, first and last seen. Devices using a private (randomized) MAC are flagged as such.
-- FR-3 Online/offline history per device. Notification when a new device appears.
+- FR-3 Online/offline history per device. Notification when a new device appears, except those of the very first scan. (D20)
 - FR-4 User can label, pin, and trust devices, and merge two entries that are the same device (e.g. after a phone changes its private MAC).
-- FR-5 Trusted devices raise no alerts. An untrusted device raises an alert when it comes online, at most once per device per hour. (D15)
+- FR-5 Trusted devices raise no alerts. An untrusted device raises an alert when it comes online, at most once per device per hour. (D15, D20)
+- FR-26 User can search and filter devices, set a device's type, wake a sleeping one (Wake-on-LAN), forget one that is offline, and trust all untrusted devices at once after seeing the list. (R11)
 
 ### 4.2 Metrics and speed
 - FR-6 Continuous latency, jitter, packet loss, DNS timing, gateway health. (R4)
 - FR-7 Wi-Fi details (SSID, band, channel, signal, link speed) and a nearby-network channel congestion view. Requires Windows location permission; if denied, the panel explains why and offers a button to grant it. (D12)
 - FR-8 Speed test (download, upload, latency, loaded latency), on demand and scheduled, with history. Cancel works mid-test. (R5)
+- FR-27 Internet outages are detected 24/7 and kept with their length and whether the router or the connection behind it failed. An alert says when one begins and ends. (R11)
+- FR-28 Latency and packet loss history for 24 hours, 7 days, 30 days and a year. (R11)
 
 ### 4.3 Usage
 - FR-9 Per-app usage on this PC by hour and day. (R8)
-- FR-10 Per-device usage by hour and day when the router adapter supports it (OpenWrt with `nlbwmon` in v0.1). Otherwise the UI says it is unavailable on this router and explains what would enable it. (R8, D3, D14)
+- FR-10 Per-device usage by hour and day when the router adapter supports it (OpenWrt with `nlbwmon`, MikroTik with Kid Control). Otherwise the UI says it is unavailable on this router and explains what would enable it. (R8, D3, D14)
 - FR-11 Views for today, 7 days, 30 days, with drill-down to an hourly chart.
+- FR-29 Internet use of the whole network, and a data plan: monthly limit, renewal day, what is left, the pace, and an alert at 80% and at 100%, each once per cycle. (R11, D21)
 
 ### 4.4 Router integration
 - FR-12 Fingerprint the gateway and select the best adapter automatically, with manual override. (D2)
 - FR-13 Capability flags drive the UI: `ListClients`, `ClientTraffic`, `ReadConfig`, `WriteConfig`, `Reboot`. Unsupported features are hidden.
-- FR-14 v0.1 adapters: `openwrt` (client list and per-client traffic), `snmp` (client list from the router ARP table, WAN totals), `upnp-igd` (WAN totals), `passive` (always available, no router access).
+- FR-14 Adapters: `ssh` (OpenWrt, ASUSWRT, DD-WRT, FreshTomato), `fritzbox`, `mikrotik`, `zte`, `snmp`, `upnp_igd`, and `passive` (always available, no router access). v0.1.0 has OpenWrt, `snmp`, `upnp_igd` and `passive`. Spec 3.2 says what each reads. (R10, D19)
 - FR-15 Router credentials are stored only by the helper, encrypted with Windows DPAPI under the service account. Never in the database or plain files.
 
 ### 4.5 AI (v0.2 and v0.3)
@@ -81,14 +102,18 @@ Lanhawk is a Rust desktop app that manages the user's network. It sees all devic
 - FR-23 First-run onboarding: helper check, gateway detection and adapter shown, optional router credentials, Wi-Fi location permission, speed test server notice, notification preferences. AI provider choice is added in v0.2.
 - FR-24 Settings: scan interval, retention, theme, accent color, low-effects mode, router override, start at login, speed test schedule.
 - FR-25 Signed NSIS installer, auto-update with no extra UAC prompt, WebView2 bootstrap. (D8, D17)
+- FR-30 Activity page: alerts and outages of the last year in one list, with filters. (R11)
+- FR-31 Security page: checks of Wi-Fi protection, open ports, the router's page, SNMP, UPnP, shared addresses and untrusted devices, each with a plain explanation and a next step. (R11, D22)
+- FR-32 Export of devices, usage, speed tests and activity as CSV. (R11)
+- FR-33 One running copy of the app per Windows session; a second start brings its window forward. (R11)
 
 ## 5. GUI requirements (R9)
 
 - UI-1 Animated live charts, smooth page and shared-element transitions, staggered list entry, tweened numbers.
 - UI-2 Radial animated network map of devices, plus sortable list; cards expand into detail.
-- UI-3 Dark default, light supported, design tokens, accent color setting.
-- UI-4 60 fps target on integrated graphics; respect reduced motion; low-effects option.
-- UI-5 Accessible: keyboard navigation, focus states, AA contrast, chart text summaries.
+- UI-3 Dark default, light and "same as Windows" supported, design tokens, accent color setting.
+- UI-4 60 fps target on integrated graphics; respect reduced motion; low-effects option. Nothing animates without end: the map rests when nobody uses the app.
+- UI-5 Accessible: keyboard navigation, focus states, AA contrast (3:1 for the edges of controls), chart text summaries, Windows contrast themes, zoom up to 200% without losing content.
 - UI-6 Performance budget at idle: UI under 1% CPU; app process plus its WebView2 processes under 200 MB RAM in total; helper under 50 MB RAM.
 
 ## 6. Non-functional requirements
@@ -101,14 +126,15 @@ Lanhawk is a Rust desktop app that manages the user's network. It sees all devic
 
 ## 7. Technology choices
 
-Rust workspace, tokio, Tauri v2, React + TypeScript + Vite + Tailwind + Framer Motion, uPlot for live charts, canvas for the network map, SQLite (`rusqlite`) with `sqlite-vec` from v0.2, `mdns-sd`, `ferrisetw` (ETW), `russh` (OpenWrt SSH), Win32 IP Helper (`SendARP`, `IcmpSendEcho`, neighbor table) and Native WiFi APIs via the `windows` crate. Details in the spec.
+Rust workspace, tokio, Tauri v2, React + TypeScript + Vite + Tailwind + Framer Motion, uPlot for live charts, canvas for the network map, SQLite (`rusqlite`) with `sqlite-vec` from v0.2, `mdns-sd`, `ferrisetw` (ETW), `russh` (router SSH), `hyper` with `native-tls` (router web interfaces), Win32 IP Helper (`SendARP`, `IcmpSendEcho`, neighbor table) and Native WiFi APIs via the `windows` crate. Details in the spec.
 
 ## 8. Release scope
 
 | Release | Contents | Tier |
 |---|---|---|
 | v0.1 | FR-1 to FR-15, FR-20 to FR-25, all GUI requirements | Free |
-| v0.2 | FR-16, FR-17 (RAG chat); more router adapters (ASUSWRT, UniFi, Fritz!Box TR-064) | Free |
+| Next (built, number not decided) | FR-26 to FR-33; router adapters `ssh`, `fritzbox`, `mikrotik`, `zte` | Free |
+| v0.2 | FR-16, FR-17 (RAG chat); UniFi adapter | Free |
 | v0.3 | FR-18, FR-19 (agent, router write support) | Pro |
 
 ## 9. Out of scope (for now)
@@ -119,6 +145,7 @@ Linux and macOS, cloud sync, multi-network profiles, port scanning, packet captu
 
 - Most consumer routers do not expose per-device traffic. Per-device usage works only with supported adapters; the UI says so plainly elsewhere.
 - OpenWrt per-client traffic needs the `nlbwmon` package on the router; the app detects it and shows how to install it if missing.
+- ZTE has no public protocol description. That adapter follows the router's own login page and community findings, and models differ.
 - Code-signing certificate cost and SmartScreen reputation before public release. v0.1.0 is unsigned.
 - Antivirus false positives on scanning behavior.
 - The helper runs as LocalSystem and parses data from LAN devices; parsers must be fuzzed and free of `unsafe`.

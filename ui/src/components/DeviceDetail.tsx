@@ -1,17 +1,26 @@
 import { useEffect, useState } from "react";
 import { motion } from "framer-motion";
-import { GitMerge, Pin, ShieldCheck, X } from "lucide-react";
+import { GitMerge, Pin, Power, ShieldCheck, Trash2, X } from "lucide-react";
 import { api, errorText } from "../api";
-import { displayName, removeDevice, upsertDevice } from "../store";
+import { displayName } from "../devices";
 import { ago, typeLabel } from "../format";
-import type { Device } from "../types";
+import { useRouter } from "../router";
+import { removeDevice, upsertDevice } from "../store";
+import type { Device, DeviceType } from "../types";
+import { Button } from "./Button";
+import { CopyButton } from "./CopyButton";
 import { Badge, OnlineDot } from "./DeviceList";
+import { Dialog } from "./Dialog";
 import { MergeDialog } from "./MergeDialog";
+import { field } from "./Page";
 import { PresenceTimeline } from "./PresenceTimeline";
 import { HistoryOf } from "./UsageDetail";
-import { useRouter } from "../router";
 
 const LABEL_MAX = 64;
+
+const TYPES = (Object.keys(typeLabel) as DeviceType[])
+  .filter((t) => t !== "unknown")
+  .sort((a, b) => typeLabel[a].localeCompare(typeLabel[b]));
 
 export function DeviceDetail({
   device,
@@ -26,51 +35,69 @@ export function DeviceDetail({
 }) {
   const [label, setLabel] = useState(device.label ?? "");
   const [error, setError] = useState<string | null>(null);
-  const [merging, setMerging] = useState(false);
+  const [asking, setAsking] = useState<"merge" | "forget" | null>(null);
+  const [woken, setWoken] = useState(false);
   const traffic = useRouter()?.capabilities.client_traffic ?? false;
+  const name = displayName(device);
 
-  // Follow edits that arrive from elsewhere (events), and device switches.
-  useEffect(() => setLabel(device.label ?? ""), [device.id, device.label]);
-  useEffect(() => setError(null), [device.id]);
+  // Follow edits that arrive from elsewhere.
+  useEffect(() => setLabel(device.label ?? ""), [device.label]);
 
-  const run = async (op: Promise<Device>) => {
+  const run = async (op: () => Promise<void>) => {
     try {
-      upsertDevice(await op);
+      await op();
       setError(null);
     } catch (e) {
       setError(errorText(e));
     }
   };
+  const change = (op: Promise<Device>) => void run(async () => upsertDevice(await op));
 
   const saveLabel = () => {
     const next = label.trim();
-    if (next === (device.label ?? "")) return;
-    void run(api.setLabel(device.id, next === "" ? null : next));
+    if (next !== (device.label ?? "")) change(api.setLabel(device.id, next || null));
   };
 
-  const merge = async (into: Device) => {
-    setMerging(false);
-    try {
+  const merge = (into: Device) => {
+    setAsking(null);
+    void run(async () => {
       upsertDevice(await api.mergeDevices(device.id, into.id));
       removeDevice(device.id);
       onMerged(into.id);
-    } catch (e) {
-      setError(errorText(e));
-    }
+    });
   };
+
+  const forget = () => {
+    setAsking(null);
+    void run(async () => {
+      await api.forgetDevice(device.id);
+      onClose();
+      removeDevice(device.id);
+    });
+  };
+
+  const wake = () =>
+    void run(async () => {
+      setWoken(false);
+      await api.wakeDevice(device.id);
+      setWoken(true);
+    });
 
   return (
     <motion.aside
       layoutId={`device-${device.id}`}
       aria-labelledby="detail-title"
-      className="flex w-80 shrink-0 flex-col gap-5 rounded-card border border-line bg-surface p-5"
-      onKeyDown={(e) => e.key === "Escape" && !merging && onClose()}
+      tabIndex={-1}
+      className="flex w-full flex-col gap-5 rounded-card border border-line bg-surface p-5 outline-none md:sticky md:top-6 md:max-h-[calc(100vh-6.5rem)] md:w-80 md:shrink-0 md:overflow-y-auto"
+      onKeyDown={(e) => e.key === "Escape" && onClose()}
     >
       <header className="flex items-start gap-3">
         <div className="min-w-0 flex-1">
           <h2 id="detail-title" className="flex items-center gap-2 text-lg font-semibold">
             <OnlineDot online={device.online} />
-            <span className="truncate">{displayName(device)}</span>
+            <span className="truncate" title={name}>
+              {name}
+            </span>
           </h2>
           <p className="mt-1 text-sm text-muted">
             {device.online ? "Online now" : `Last seen ${ago(device.last_seen)}`}
@@ -80,47 +107,80 @@ export function DeviceDetail({
           type="button"
           onClick={onClose}
           aria-label="Close details"
-          className="rounded-lg p-1 text-muted hover:text-fg"
+          className="rounded-lg p-1 text-muted hover:bg-surface-2 hover:text-fg"
         >
-          <X className="size-4" />
+          <X className="size-4" aria-hidden />
         </button>
       </header>
 
-      <label className="flex flex-col gap-1 text-sm">
-        <span className="text-muted">Name</span>
-        <input
-          value={label}
-          maxLength={LABEL_MAX}
-          placeholder={device.hostname ?? device.vendor ?? device.mac}
-          onChange={(e) => setLabel(e.target.value)}
-          onBlur={saveLabel}
-          onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
-          className="rounded-lg border border-line bg-surface-2 px-3 py-2 outline-none focus:border-accent"
-        />
-      </label>
+      <div className="grid gap-3 text-sm">
+        <label className="flex flex-col gap-1">
+          <span className="text-muted">Name</span>
+          <input
+            value={label}
+            maxLength={LABEL_MAX}
+            placeholder={device.hostname ?? device.vendor ?? device.mac}
+            onChange={(e) => setLabel(e.target.value)}
+            onBlur={saveLabel}
+            onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
+            className={field}
+          />
+        </label>
+        <label className="flex flex-col gap-1">
+          <span className="text-muted">Type</span>
+          <select
+            value={device.type_by_user ? device.device_type : ""}
+            onChange={(e) => change(api.setDeviceType(device.id, (e.target.value || null) as DeviceType | null))}
+            className={field}
+          >
+            <option value="">
+              {device.type_by_user ? "Automatic" : `Automatic: ${typeLabel[device.device_type]}`}
+            </option>
+            {TYPES.map((t) => (
+              <option key={t} value={t}>
+                {typeLabel[t]}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
 
       <div className="flex flex-wrap gap-2">
         <Toggle
           on={device.pinned}
-          onClick={() => void run(api.setPinned(device.id, !device.pinned))}
-          icon={<Pin className="size-4" />}
+          onClick={() => change(api.setPinned(device.id, !device.pinned))}
+          icon={<Pin className="size-4" aria-hidden />}
           label={device.pinned ? "Pinned" : "Pin to top"}
         />
         <Toggle
           on={device.trusted}
-          onClick={() => void run(api.setTrusted(device.id, !device.trusted))}
-          icon={<ShieldCheck className="size-4" />}
+          onClick={() => change(api.setTrusted(device.id, !device.trusted))}
+          icon={<ShieldCheck className="size-4" aria-hidden />}
           label={device.trusted ? "Trusted" : "Trust"}
         />
-        <button
-          type="button"
-          onClick={() => setMerging(true)}
-          className="flex items-center gap-2 rounded-lg border border-line px-3 py-1.5 text-sm hover:bg-surface-2"
-        >
-          <GitMerge className="size-4" /> Merge into…
-        </button>
+        {/* A private address belongs to no network card, so nothing listens for it. */}
+        {!device.online && !device.private_mac && (
+          <Button onClick={wake}>
+            <Power className="size-4" aria-hidden />
+            Wake up
+          </Button>
+        )}
+        <Button onClick={() => setAsking("merge")}>
+          <GitMerge className="size-4" aria-hidden />
+          Merge into…
+        </Button>
+        {!device.online && (
+          <Button look="danger" onClick={() => setAsking("forget")}>
+            <Trash2 className="size-4" aria-hidden />
+            Forget
+          </Button>
+        )}
       </div>
-
+      <p role="status" className="text-sm text-muted empty:hidden">
+        {woken &&
+          !device.online &&
+          "Signal sent. The device starts only if it supports Wake-on-LAN and has it switched on."}
+      </p>
       {error && (
         <p role="alert" className="text-sm text-bad">
           {error}
@@ -134,29 +194,39 @@ export function DeviceDetail({
 
       {traffic && (
         <section aria-label="Data use" className="flex flex-col gap-2">
-          <h3 className="text-sm font-medium">Data use, last 7 days</h3>
-          <HistoryOf kind="device" id={device.id} name={displayName(device)} range="week" height={120} />
+          <h3 className="text-sm font-medium">Data use, last 30 days</h3>
+          <HistoryOf kind="device" id={device.id} name={name} range="month" height={130} />
         </section>
       )}
 
-      <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-sm">
-        <Row k="IP" v={device.ip ?? "—"} />
-        <Row k="MAC" v={device.mac} mono>
+      <dl className="grid grid-cols-[auto_1fr] items-center gap-x-4 gap-y-1.5 text-sm">
+        <Row k="IP" v={device.ip} copy="IP address" />
+        <Row k="MAC" v={device.mac} copy="MAC address">
           {device.private_mac && <Badge tone="muted">Private</Badge>}
         </Row>
-        <Row k="Vendor" v={device.vendor ?? "—"} />
-        <Row k="Hostname" v={device.hostname ?? "—"} />
-        <Row k="Type" v={typeLabel[device.device_type] ?? device.device_type} />
+        <Row k="Maker" v={device.vendor} />
+        <Row k="Hostname" v={device.hostname} />
         <Row k="First seen" v={new Date(device.first_seen).toLocaleString()} />
       </dl>
 
-      {merging && (
-        <MergeDialog
-          from={device}
-          devices={devices}
-          onPick={(d) => void merge(d)}
-          onClose={() => setMerging(false)}
-        />
+      {asking === "merge" && (
+        <MergeDialog from={device} devices={devices} onPick={merge} onClose={() => setAsking(null)} />
+      )}
+      {asking === "forget" && (
+        <Dialog title={`Forget ${name}?`} onClose={() => setAsking(null)}>
+          <p className="mt-2 text-sm text-muted">
+            Its name, history and data use are deleted for good. If it joins again, Lanhawk treats it as a new
+            device.
+          </p>
+          <div className="mt-5 flex justify-end gap-2">
+            <Button autoFocus onClick={() => setAsking(null)}>
+              Cancel
+            </Button>
+            <Button look="danger" onClick={forget}>
+              Forget device
+            </Button>
+          </div>
+        </Dialog>
       )}
     </motion.aside>
   );
@@ -191,19 +261,23 @@ function Toggle({
 function Row({
   k,
   v,
-  mono,
+  copy,
   children,
 }: {
   k: string;
-  v: string;
-  mono?: boolean;
+  v: string | null;
+  /** What the copy button copies; no button without it. */
+  copy?: string;
   children?: React.ReactNode;
 }) {
   return (
     <>
       <dt className="text-muted">{k}</dt>
-      <dd className={`flex items-center gap-2 truncate ${mono ? "font-mono text-xs" : ""}`}>
-        {v}
+      <dd className="flex min-h-6 min-w-0 items-center gap-1.5">
+        <span className="truncate select-text" title={v ?? undefined}>
+          {v ?? "—"}
+        </span>
+        {copy && v && <CopyButton text={v} what={copy} />}
         {children}
       </dd>
     </>

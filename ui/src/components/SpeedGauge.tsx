@@ -1,7 +1,7 @@
 import { useEffect } from "react";
 import { motion, useReducedMotionConfig, useSpring, useTransform } from "framer-motion";
 import { bps, ms } from "../format";
-import type { SpeedRunState } from "../speed";
+import type { SpeedRunState } from "../speedRun";
 
 const MIN = 1e6;
 const MAX = 2e9;
@@ -9,6 +9,8 @@ const SWEEP = 240;
 const R = 80;
 const CX = 100;
 const CY = 100;
+/** Ends before the labels. */
+const NEEDLE = R - 30;
 const PHASE_LABEL = { latency: "Latency", download: "Download", upload: "Upload" } as const;
 
 /** 0..1 on a log scale from 1 Mbps to 2 Gbps. */
@@ -49,7 +51,8 @@ export function SpeedGauge({ state, lastDown }: { state: SpeedRunState; lastDown
     else spring.set(f);
   }, [value, reduce, spring]);
   const angle = useTransform(spring, (f) => START + f * SWEEP);
-  const needle = useTransform(angle, (a) => `rotate(${a} ${CX} ${CY})`);
+  const tipX = useTransform(angle, (a) => point(a, NEEDLE)[0]);
+  const tipY = useTransform(angle, (a) => point(a, NEEDLE)[1]);
   const fillPath = useTransform(spring, (f) => (f > 0.001 ? arc(START, START + f * SWEEP) : ""));
 
   const label = running ? PHASE_LABEL[running.phase] : state.type === "finished" ? "Download" : "Last download";
@@ -74,7 +77,7 @@ export function SpeedGauge({ state, lastDown }: { state: SpeedRunState; lastDown
             </text>
           );
         })}
-        <motion.line x1={CX} y1={CY} x2={CX} y2={CY - R + 8} stroke="var(--text)" strokeWidth={2.5} strokeLinecap="round" transform={needle} />
+        <motion.line x1={CX} y1={CY} x2={tipX} y2={tipY} stroke="var(--text)" strokeWidth={2.5} strokeLinecap="round" />
         <circle cx={CX} cy={CY} r={5} fill="var(--text)" />
         <text x={CX} y={CY + 32} textAnchor="middle" fontSize={18} fontWeight={600} fill="var(--text)">
           {big}

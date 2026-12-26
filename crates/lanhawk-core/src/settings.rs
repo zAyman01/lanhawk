@@ -12,6 +12,8 @@ pub const RAW_KEEP_DAYS: [u32; 5] = [1, 3, 7, 14, 30];
 pub const HOURLY_KEEP_DAYS: [u32; 4] = [30, 90, 180, 365];
 /// Longest accepted custom probe host.
 pub const PROBE_HOST_MAX: usize = 100;
+/// Largest data plan, in GB (1 GB = 10^9 bytes, as providers count).
+pub const DATA_LIMIT_GB_MAX: u32 = 100_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -28,7 +30,14 @@ pub struct Settings {
     pub router_adapter: Option<AdapterKind>,
     pub notify_new_device: bool,
     pub notify_untrusted: bool,
+    pub notify_internet: bool,
+    pub notify_data_limit: bool,
     pub check_updates: bool,
+    /// Monthly data plan in GB; `None` means unlimited.
+    pub data_limit_gb: Option<u32>,
+    /// Day of the month the plan renews, 1 to 31. In a shorter month it
+    /// renews on the last day.
+    pub data_cycle_day: u8,
 }
 
 impl Default for Settings {
@@ -42,7 +51,11 @@ impl Default for Settings {
             router_adapter: None,
             notify_new_device: true,
             notify_untrusted: true,
+            notify_internet: true,
+            notify_data_limit: true,
             check_updates: true,
+            data_limit_gb: None,
+            data_cycle_day: 1,
         }
     }
 }
@@ -63,6 +76,17 @@ mod tests {
         assert_eq!(s.probe_host.as_deref(), Some("nas"));
         assert_eq!((s.scan_interval_secs, s.raw_keep_days), (60, 7));
         assert!(s.notify_new_device && s.notify_untrusted && s.check_updates);
+        assert!(s.notify_internet && s.notify_data_limit);
+        assert_eq!((s.data_limit_gb, s.data_cycle_day), (None, 1));
+    }
+
+    #[test]
+    fn old_adapter_name_does_not_reset_the_settings() {
+        let s: Settings =
+            serde_json::from_str(r#"{"router_adapter":"openwrt","scan_interval_secs":300}"#)
+                .unwrap();
+        assert_eq!(s.router_adapter, Some(AdapterKind::Ssh));
+        assert_eq!(s.scan_interval_secs, 300);
     }
 
     #[test]

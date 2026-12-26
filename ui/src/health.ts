@@ -1,6 +1,8 @@
 // Network health from the live probe samples. No I/O, so `node --test` can
 // run it.
 
+import { PAUSE_MS } from "./chartData.ts";
+import { pct } from "./format.ts";
 import type { Sample, SampleKind } from "./types";
 
 type Series = ReadonlyMap<string, readonly Sample[]>;
@@ -56,12 +58,21 @@ function penalty(value: number | null, from: number, to: number, max: number): n
   return Math.min(1, Math.max(0, (value - from) / (to - from))) * max;
 }
 
-/** Loss of `host` over the helper's 60 s window. Idle probing sends only about
- * six pings in that time, so one miss would read as 17%: it takes two. */
-function steadyLoss(s: Series, host: Sample, now: number): number | null {
+/** Pings to `host` without an answer in the 60 s that its loss is about. */
+function missed(s: Series, host: Sample, now: number): number {
   const pings = s.get(`ping:${host.target}`) ?? [];
-  const missed = pings.filter((x) => x.ts > now - 60_000 && x.ms === null).length;
-  return missed >= 2 ? host.loss : 0;
+  return pings.filter((x) => x.ts > now - 60_000 && x.ms === null).length;
+}
+
+/** Idle probing sends only about six pings in that time, so one miss would
+ * read as 17%: it takes two. */
+function steadyLoss(s: Series, host: Sample, now: number): number | null {
+  return missed(s, host, now) >= 2 ? host.loss : 0;
+}
+
+/** The loss of `host` for people to read; it agrees with the score. */
+export function lossText(s: Series, host: Sample | null, now = Date.now()): string {
+  return host && missed(s, host, now) === 1 ? "1 ping" : pct(host?.loss ?? null);
 }
 
 /** Null until there are samples. */
@@ -79,7 +90,8 @@ export function health(s: Series, now = Date.now()): Health | null {
     ["Unsteady latency", penalty(net.jitter_ms, 8, 60, 15)],
     ["Slow DNS", dns ? (dns.ms === null ? 15 : penalty(dns.ms, 80, 400, 10)) : 0],
   ];
-  const score = Math.round(100 - costs.reduce((a, [, c]) => a + c, 0));
+  // Together the costs can be more than 100.
+  const score = Math.max(0, Math.round(100 - costs.reduce((a, [, c]) => a + c, 0)));
   const worst = costs.reduce((a, b) => (b[1] > a[1] ? b : a));
   const [label, tone]: [string, Health["tone"]] =
     score >= 90 ? ["Excellent", "good"] : score >= 70 ? ["Good", "good"] : score >= 45 ? ["Fair", "warn"] : ["Poor", "bad"];
@@ -99,11 +111,11 @@ export function sparkline(list: readonly Sample[], w: number, h: number): string
   const mid = (max + min) / 2;
   let pen = "M";
   let path = "";
+  let before = t0;
   for (const x of list) {
-    if (x.ms === null) {
-      pen = "M";
-      continue;
-    }
+    if (x.ms === null || x.ts - before > PAUSE_MS) pen = "M";
+    before = x.ts;
+    if (x.ms === null) continue;
     const px = ((x.ts - t0) / span) * w;
     const py = h / 2 - ((x.ms - mid) / range) * (h - 4);
     path += `${pen}${px.toFixed(1)},${py.toFixed(1)}`;
