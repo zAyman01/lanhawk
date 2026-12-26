@@ -23,20 +23,15 @@ mod xml;
 mod zte;
 
 pub use detect::{Choice, Detection, choose, detect};
+/// A login belongs to the MAC address of its gateway.
+pub use lanhawk_core::GatewayInfo;
 
 use async_trait::async_trait;
 use lanhawk_core::{
-    AdapterKind, Capabilities, Mac, PortForward, RouterClient, RouterCredentials, RouterHint,
-    Secret, TrafficCounter, WanCounters,
+    AdapterKind, Capabilities, PortForward, RouterClient, RouterCredentials, RouterHint, Secret,
+    TrafficCounter, WanCounters,
 };
-use std::net::{IpAddr, Ipv4Addr};
-
-/// The default gateway. Its MAC identifies the network a login belongs to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GatewayInfo {
-    pub ip: Ipv4Addr,
-    pub mac: Mac,
-}
+use std::net::IpAddr;
 
 /// A saved login for one gateway.
 #[derive(Debug, Clone, PartialEq, Eq)]

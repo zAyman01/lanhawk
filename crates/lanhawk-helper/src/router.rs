@@ -13,6 +13,8 @@ use lanhawk_ipc::IpcError;
 use lanhawk_router::{
     Detection, GatewayInfo, Login, RouterAdapter, RouterError, RouterReading, choose,
 };
+#[cfg(windows)]
+use lanhawk_scan::win::NetworkGate;
 use lanhawk_store::{Store, StoreError};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
@@ -22,9 +24,6 @@ use tokio::time::{Instant, timeout};
 
 /// Device counters are read this often (spec 4.4).
 pub const POLL_EVERY: Duration = Duration::from_secs(60);
-/// How often a router is looked for until one is found: this PC may not be
-/// connected yet, or a reply got lost.
-const LOOK_EVERY: Duration = Duration::from_secs(5);
 const POLL_TIMEOUT: Duration = Duration::from_secs(20);
 const SIGN_OUT_TIMEOUT: Duration = Duration::from_secs(3);
 /// A router that offers nothing, or keeps failing, is looked at again.
@@ -446,21 +445,39 @@ fn record(
     Ok(events)
 }
 
-/// Polls until `shutdown` turns true. `find` looks for the router; it is told
-/// which one was found last.
+/// Ends when the router of `gateway` may no longer be asked.
 #[cfg(windows)]
-pub async fn run<N: Network, F: Future<Output = Option<GatewayInfo>> + Send>(
+async fn refused(gate: &NetworkGate, gateway: Option<GatewayInfo>) {
+    let mut networks = gate.subscribe();
+    while gate.router(gateway) == Some(gateway) {
+        if networks.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Polls the router of a network that may be scanned, until `shutdown` turns
+/// true. The gate wakes it when that network changes.
+#[cfg(windows)]
+pub async fn run<N: Network>(
     mut watcher: Watcher<N>,
-    find: impl Fn(Option<GatewayInfo>) -> F + Send,
+    gate: Arc<NetworkGate>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     let ctl = watcher.ctl.clone();
+    let mut networks = gate.subscribe();
     let mut tick = tokio::time::interval(POLL_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Kept while it is not certain which router is there.
+    let mut again = false;
     loop {
-        let again = tokio::select! {
-            _ = tick.tick() => false,
-            () = ctl.wake.notified() => true,
+        let due = tokio::select! {
+            _ = tick.tick() => true,
+            () = ctl.wake.notified() => {
+                again = true;
+                true
+            }
+            Ok(()) = networks.changed() => false,
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
                     break;
@@ -468,36 +485,25 @@ pub async fn run<N: Network, F: Future<Output = Option<GatewayInfo>> + Send>(
                 continue;
             }
         };
-        let gateway = find(watcher.gateway).await;
-        tokio::select! {
-            () = watcher.step(gateway, again) => {}
-            _ = shutdown.wait_for(|stop| *stop) => break,
+        let Some(gateway) = gate.router(watcher.gateway) else {
+            continue;
+        };
+        if gateway != watcher.gateway {
+            // The user said no; that router is still there.
+            if watcher.gateway.is_some_and(|g| gate.is_here(g)) {
+                watcher.close().await;
+            }
+        } else if !due && !again {
+            continue;
         }
-        if watcher.gateway.is_none() {
-            tick.reset_after(LOOK_EVERY);
+        tokio::select! {
+            () = watcher.step(gateway, again) => again = false,
+            // Whatever it was doing is not finished: start over later.
+            () = refused(&gate, gateway) => watcher.detected_at = None,
+            _ = shutdown.wait_for(|stop| *stop) => break,
         }
     }
     watcher.close().await;
-}
-
-/// The first of the default `gateways` that answers ARP. Its MAC tells
-/// networks apart. One lost reply is not a network change, so `last` stays
-/// while its address is still a gateway.
-#[cfg(windows)]
-pub async fn find_gateway(
-    gateways: Vec<std::net::IpAddr>,
-    last: Option<GatewayInfo>,
-) -> Option<GatewayInfo> {
-    use std::net::{IpAddr, Ipv4Addr};
-    let last = last.filter(|g| gateways.contains(&IpAddr::V4(g.ip)));
-    let found = tokio::task::spawn_blocking(move || {
-        gateways.into_iter().find_map(|ip| {
-            let IpAddr::V4(ip) = ip else { return None };
-            let mac = lanhawk_scan::win::iphlp::send_arp(ip, Ipv4Addr::UNSPECIFIED)?;
-            Some(GatewayInfo { ip, mac })
-        })
-    });
-    found.await.unwrap_or_default().or(last)
 }
 
 #[cfg(all(test, windows))]
@@ -531,6 +537,8 @@ mod tests {
         polls: Arc<Mutex<VecDeque<Poll>>>,
         polled: Arc<Mutex<u32>>,
         signed_out: Arc<Mutex<u32>>,
+        /// How long each poll takes.
+        slow: Arc<Mutex<Duration>>,
         /// "detect" or "poll" panics once.
         panic_in: Arc<Mutex<&'static str>>,
     }
@@ -557,6 +565,8 @@ mod tests {
         }
         async fn poll(&mut self) -> Poll {
             self.1.maybe_panic("poll");
+            let slow = *lock(&self.1.slow);
+            tokio::time::sleep(slow).await;
             *lock(&self.1.polled) += 1;
             lock(&self.1.polls)
                 .pop_front()
@@ -704,6 +714,7 @@ mod tests {
             Arc::default(),
             Arc::default(),
             r.ctl.clone(),
+            NetworkGate::new(Default::default()),
         );
         for (router_adapter, again) in [
             (Some(AdapterKind::Snmp), true),
@@ -949,27 +960,112 @@ mod tests {
         assert_ne!(r.ctl.public_key().unwrap(), public);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn router_is_looked_for_often_until_it_is_found() {
-        let r = rig();
-        let start = Instant::now();
-        let looks = Arc::new(Mutex::new(Vec::new()));
-        let find = {
-            let looks = looks.clone();
-            // Not connected yet, then a lost ARP reply.
-            move |_| {
-                let mut looks = lock(&looks);
-                looks.push(start.elapsed().as_secs());
-                std::future::ready((looks.len() > 2).then(|| gw(1)))
-            }
+    /// This PC on the network of `gateway`; `None` while that is not certain.
+    fn look(gate: &NetworkGate, gateway: Option<GatewayInfo>) {
+        use lanhawk_scan::{network::Neighbor, subnet};
+        let adapter = subnet::IfInfo {
+            index: 1,
+            if_type: 6,
+            up: true,
+            mac: None,
+            ipv4: vec![subnet::Ipv4Net {
+                addr: Ipv4Addr::new(192, 168, 1, 9),
+                prefix: 24,
+            }],
+            gateway: Some(gw(1).ip),
+            dns: vec![],
+            name: "Ethernet".into(),
         };
+        let row = gateway.map(|g| Neighbor {
+            if_index: 1,
+            ip: g.ip.into(),
+            mac: g.mac,
+            reachable: true,
+            confirmed: Duration::ZERO,
+            fixed: false,
+        });
+        gate.look(vec![adapter], row.as_slice());
+    }
+
+    /// Like the scanner, which looks again and again: after a pause the first
+    /// look alone is not certain.
+    async fn look_twice(gate: &NetworkGate, gateway: GatewayInfo) {
+        look(gate, Some(gateway));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        look(gate, Some(gateway));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_router_of_an_allowed_network_is_asked() {
+        // Between two polls, so that what follows is not mixed with one.
+        const HOUR: Duration = Duration::from_secs(3570);
+        const SECOND: Duration = Duration::from_secs(1);
+        let r = rig();
+        let gate = NetworkGate::new(Default::default());
         let (stop, stopped) = tokio::sync::watch::channel(false);
-        let task = tokio::spawn(run(r.w, find, stopped));
-        tokio::time::sleep(Duration::from_secs(80)).await;
+        let task = tokio::spawn(run(r.w, gate.clone(), stopped));
+        let fake = r.fake.clone();
+        let asked = || (lock(&fake.logins).len(), *lock(&fake.polled));
+        let signed_out = || *lock(&fake.signed_out);
+
+        look(&gate, Some(gw(1)));
+        r.ctl.detect();
+        tokio::time::sleep(HOUR).await;
+        assert_eq!(asked(), (0, 0));
+        assert_eq!(r.ctl.status(), RouterStatus::default());
+
+        gate.set_answer(gw(1), true);
+        tokio::time::sleep(SECOND).await;
+        assert_eq!(asked(), (1, 1));
+        assert!(r.ctl.status().gateway.is_some());
+
+        // Not certain for a while, then the same router: no new check, which
+        // would only be due after REDETECT_EVERY.
+        look(&gate, None);
+        tokio::time::sleep(Duration::from_secs(570)).await;
+        assert_eq!(asked(), (1, 1));
+        look_twice(&gate, gw(1)).await;
+        tokio::time::sleep(POLL_EVERY).await;
+        assert_eq!(asked().0, 1);
+        assert!(asked().1 > 1);
+
+        gate.set_answer(gw(1), false);
+        tokio::time::sleep(SECOND).await;
+        assert_eq!(signed_out(), 1);
+        assert_eq!(r.ctl.status(), RouterStatus::default());
+        let before = asked();
+        tokio::time::sleep(HOUR).await;
+        assert_eq!(asked(), before);
+
+        // Another router at that address is not signed out of.
+        gate.set_answer(gw(1), true);
+        tokio::time::sleep(SECOND).await;
+        look_twice(&gate, gw(2)).await;
+        assert!(gate.is_here(gw(2)));
+        tokio::time::sleep(HOUR).await;
+        assert_eq!(asked(), (before.0 + 1, before.1 + 1));
+        assert_eq!(signed_out(), 1);
         stop.send(true).unwrap();
         task.await.unwrap();
-        assert_eq!(*lock(&looks), [0, 5, 10, 70]);
-        assert_eq!(*lock(&r.fake.polled), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_no_ends_a_poll_that_is_going_on() {
+        let r = rig();
+        *lock(&r.fake.slow) = Duration::from_secs(15);
+        let gate = NetworkGate::new([(gw(1), true)].into());
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        look(&gate, Some(gw(1)));
+        let task = tokio::spawn(run(r.w, gate.clone(), stopped));
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(*lock(&r.fake.polled), 0);
+        gate.set_answer(gw(1), false);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(*lock(&r.fake.polled), 0);
+        assert_eq!(*lock(&r.fake.signed_out), 1);
+        assert_eq!(r.ctl.status(), RouterStatus::default());
+        stop.send(true).unwrap();
+        task.await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]

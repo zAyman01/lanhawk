@@ -1,14 +1,15 @@
 //! Messages exchanged on the pipe. Fixed, typed command set: no arbitrary execution.
 
 use lanhawk_core::{
-    Alert, AppId, DataPlan, Device, DeviceId, DeviceType, DeviceUsage, Event, InternetUsage,
-    Outage, RollupBucket, RouterCredentials, RouterStatus, Sample, SampleRollup, Settings,
-    SpeedTest, Timestamp, UsagePoint, UsageRange, UsageSeries, UsageSummary,
+    Alert, AppId, DataPlan, Device, DeviceId, DeviceType, DeviceUsage, Event, GatewayInfo,
+    InternetUsage, Network, Outage, RollupBucket, RouterCredentials, RouterStatus, Sample,
+    SampleRollup, Settings, SpeedTest, Timestamp, UsagePoint, UsageRange, UsageSeries,
+    UsageSummary,
 };
 use serde::{Deserialize, Serialize};
 
 /// Bumped on any incompatible change. App and helper must match exactly.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
@@ -155,6 +156,14 @@ pub enum Command {
     SetDataUsed {
         used: Option<u64>,
     },
+    /// The networks this PC is on now.
+    Networks,
+    /// Whether to scan the network of that gateway. Refused when this PC is
+    /// not on it.
+    AnswerNetwork {
+        gateway: GatewayInfo,
+        scan: bool,
+    },
     /// Installs a downloaded installer after checking its signature.
     ApplyUpdate {
         path: String,
@@ -187,6 +196,7 @@ pub enum Reply {
     Outages(Vec<Outage>),
     InternetUsage(InternetUsage),
     DataPlan(Box<DataPlan>),
+    Networks(Vec<Network>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -445,6 +455,32 @@ mod tests {
             }
         );
         assert!(!shown.contains("hunter2"), "{shown}");
+    }
+
+    #[test]
+    fn network_json_shape() {
+        let gateway = GatewayInfo {
+            ip: "192.168.1.1".parse().unwrap(),
+            mac: "da:00:00:00:00:01".parse().unwrap(),
+        };
+        let json = serde_json::json!({"ip":"192.168.1.1","mac":"da:00:00:00:00:01"});
+        let cmd = Command::AnswerNetwork {
+            gateway,
+            scan: true,
+        };
+        assert_eq!(
+            serde_json::to_value(cmd).unwrap(),
+            serde_json::json!({"type":"answer_network","data":{"gateway":json,"scan":true}})
+        );
+        let event = Event::Networks(vec![Network {
+            gateway,
+            adapters: vec!["Wi-Fi".into()],
+            scan: None,
+        }]);
+        assert_eq!(
+            serde_json::to_value(event).unwrap(),
+            serde_json::json!({"type":"networks","data":[{"gateway":json,"adapters":["Wi-Fi"],"scan":null}]})
+        );
     }
 
     #[test]

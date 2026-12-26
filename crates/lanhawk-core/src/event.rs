@@ -1,6 +1,6 @@
 use crate::{
-    DataPlan, Device, DeviceId, DeviceUsageTick, InternetTick, Outage, RouterStatus, Sample,
-    SpeedTestOutcome, SpeedTestProgress, Timestamp, UsageTick,
+    DataPlan, Device, DeviceId, DeviceUsageTick, InternetTick, Network, Outage, RouterStatus,
+    Sample, SpeedTestOutcome, SpeedTestProgress, Timestamp, UsageTick,
 };
 use serde::{Deserialize, Serialize};
 
@@ -59,6 +59,8 @@ pub enum Event {
     Outage(Outage),
     InternetTick(InternetTick),
     DataPlan(Box<DataPlan>),
+    /// The networks this PC is on now, with the user's answers.
+    Networks(Vec<Network>),
 }
 
 #[cfg(test)]

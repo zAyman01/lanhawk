@@ -56,16 +56,22 @@ Decided by the builder for R10 to R12; the owner has not reviewed them:
 | ID | Topic | Decision |
 |---|---|---|
 | D19 | Which routers get a login | Those whose protocol is documented, or could be confirmed on the device itself: SSH firmwares, FRITZ!Box, MikroTik, ZTE. Other brands get SNMP and UPnP where they have them, because a guessed protocol would show wrong numbers. |
-| D20 | What needs no alert (extends D15) | This PC is trusted from the start. The devices found by the very first scan raise no alerts, since all of them are new. The router is not trusted by itself: a stranger that takes over its address has to raise an alert. |
+| D20 | What needs no alert (extends D15) | This PC is trusted from the start. The devices found by the first scan after the user allowed a network (D23) raise no alerts, since all of them are new. The router is not trusted by itself: a stranger that takes over its address has to raise an alert. |
 | D21 | Data plan | Measured with the router's own counter where it has one, else with this PC's traffic, and the UI says which. The user can enter the provider's figure at any time. |
 | D22 | Security page | Read-only checks of facts Lanhawk already has. It never scans ports or tries passwords, and says when a check could not be done. |
+
+Decided by the owner on 2026-12-25:
+
+| ID | Topic | Decision |
+|---|---|---|
+| D23 | Asking before a scan | Lanhawk scans a network only after the user allowed it, and asks once per network. The setup guide asks on the very first start; an existing installation is asked once too, also at home. |
 
 ## 4. Functional requirements
 
 ### 4.1 Discovery and devices
-- FR-1 Discover devices on the local subnet (ARP sweep, OS neighbor table, mDNS, SSDP, NetBIOS name query) and show a live connected-device list. (R3, R7)
+- FR-1 Discover devices on the local subnet (ARP sweep, OS neighbor table, mDNS, SSDP, NetBIOS name query) and show a live connected-device list, on networks the user allowed. (R3, R7, D23)
 - FR-2 Per device: name, IP, MAC, vendor, type guess, online state, first and last seen. Devices using a private (randomized) MAC are flagged as such.
-- FR-3 Online/offline history per device. Notification when a new device appears, except those of the very first scan. (D20)
+- FR-3 Online/offline history per device. Notification when a new device appears, except those of the first scan after the user allowed a network. (D20, D23)
 - FR-4 User can label, pin, and trust devices, and merge two entries that are the same device (e.g. after a phone changes its private MAC).
 - FR-5 Trusted devices raise no alerts. An untrusted device raises an alert when it comes online, at most once per device per hour. (D15, D20)
 - FR-26 User can search and filter devices, set a device's type, wake a sleeping one (Wake-on-LAN), forget one that is offline, and trust all untrusted devices at once after seeing the list. (R11)
@@ -98,14 +104,15 @@ Decided by the builder for R10 to R12; the owner has not reviewed them:
 ### 4.6 App behavior and distribution
 - FR-20 Helper service installed with the app, auto-started, self-repairing, never launched by the user. It collects 24/7 and owns the database. (D6, D13)
 - FR-21 The app starts at login into the system tray (setting, on by default) so notifications work while the window is closed. Alerts raised while no app is running are shown on next launch.
-- FR-22 If the helper is unavailable, the app still shows live discovery and metrics (no history, no per-app usage) with a banner and a one-click repair.
-- FR-23 First-run onboarding: helper check, gateway detection and adapter shown, optional router credentials, Wi-Fi location permission, speed test server notice, notification preferences. AI provider choice is added in v0.2.
-- FR-24 Settings: scan interval, retention, theme, accent color, low-effects mode, router override, start at login, speed test schedule.
+- FR-22 If the helper is unavailable, the app still shows live discovery and metrics (no history, no per-app usage) with a banner and a one-click repair. It scans only networks that the helper said are allowed since the app started, or that the user allows then. (D23)
+- FR-23 First-run onboarding: helper check, whether to scan this network, gateway detection and adapter shown, optional router credentials, Wi-Fi location permission, speed test server notice, notification preferences. AI provider choice is added in v0.2.
+- FR-24 Settings: whether to scan this network, scan interval, retention, theme, accent color, low-effects mode, router override, start at login, speed test schedule.
 - FR-25 Signed NSIS installer, auto-update with no extra UAC prompt, WebView2 bootstrap. (D8, D17)
 - FR-30 Activity page: alerts and outages of the last year in one list, with filters. (R11)
 - FR-31 Security page: checks of Wi-Fi protection, open ports, the router's page, SNMP, UPnP, shared addresses and untrusted devices, each with a plain explanation and a next step. (R11, D22)
 - FR-32 Export of devices, usage, speed tests and activity as CSV. (R11)
 - FR-33 One running copy of the app per Windows session; a second start brings its window forward. (R11)
+- FR-34 On a network without an answer nothing is scanned and no router is asked. A banner on every page asks, and one notification does while the window is hidden. After a no, the pages, the status bar and the tray say that the network is not scanned. Pings, DNS lookups, speed tests and per-app usage go on. (D23)
 
 ## 5. GUI requirements (R9)
 
@@ -119,7 +126,7 @@ Decided by the builder for R10 to R12; the owner has not reviewed them:
 ## 6. Non-functional requirements
 
 - NF-1 Privacy: data local by default; no telemetry; cloud AI shows exactly what data it sends and can be limited to aggregated summaries.
-- NF-2 Security: helper IPC on a named pipe that rejects remote clients and is ACL-restricted to the installing user and Administrators; fixed, typed command set; inputs validated at the boundary; active scanning only on the user's own subnet; no port scanning.
+- NF-2 Security: helper IPC on a named pipe that rejects remote clients and is ACL-restricted to the installing user and Administrators; fixed, typed command set; inputs validated at the boundary; active scanning only on the user's own subnet, and only on a network the user allowed (D23); no port scanning.
 - NF-3 Reversibility: any change applied to a router is snapshotted and can be rolled back.
 - NF-4 Extensibility: OS-specific code behind traits so other platforms can be added later; Pro code in separate crates from the open-source core.
 - NF-5 Quality: unit, integration, UI and visual regression tests; CI on Windows with fmt, clippy, tests, installer build; dependency audit.
@@ -133,7 +140,7 @@ Rust workspace, tokio, Tauri v2, React + TypeScript + Vite + Tailwind + Framer M
 | Release | Contents | Tier |
 |---|---|---|
 | v0.1 | FR-1 to FR-15, FR-20 to FR-25, all GUI requirements | Free |
-| Next (built, number not decided) | FR-26 to FR-33; router adapters `ssh`, `fritzbox`, `mikrotik`, `zte` | Free |
+| Next (built, number not decided) | FR-26 to FR-34; router adapters `ssh`, `fritzbox`, `mikrotik`, `zte` | Free |
 | v0.2 | FR-16, FR-17 (RAG chat); UniFi adapter | Free |
 | v0.3 | FR-18, FR-19 (agent, router write support) | Pro |
 

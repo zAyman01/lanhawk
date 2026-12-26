@@ -1,10 +1,12 @@
-//! Background listeners (mDNS, SSDP) and the NetBIOS name query.
+//! What devices say about themselves: mDNS, SSDP and the NetBIOS name query.
 
 use crate::identity::{self, Identity};
 use crate::netbios::{NbstatInfo, build_nbstat_query, parse_nbstat};
 use crate::ssdp::{M_SEARCH, parse_ssdp};
+use crate::subnet::IfInfo;
 use lanhawk_core::ObservationSource;
-use mdns_sd::{ServiceDaemon, ServiceEvent};
+use mdns_sd::{IfKind, ServiceDaemon, ServiceEvent};
+use socket2::SockRef;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -16,7 +18,6 @@ use tokio::task::JoinHandle;
 const MDNS_META: &str = "_services._dns-sd._udp.local.";
 const MAX_SERVICE_TYPES: usize = 64;
 const SSDP_ADDR: (Ipv4Addr, u16) = (Ipv4Addr::new(239, 255, 255, 250), 1900);
-const SSDP_EVERY: Duration = Duration::from_secs(10);
 const SSDP_LISTEN: Duration = Duration::from_secs(3);
 const NBSTAT_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -28,12 +29,57 @@ pub struct Hit {
     pub source: ObservationSource,
 }
 
-/// Browses every advertised mDNS service type and reports resolved hosts.
-pub fn spawn_mdns(tx: mpsc::Sender<Hit>) -> io::Result<(ServiceDaemon, JoinHandle<()>)> {
+/// Listens until it is dropped.
+pub struct Mdns {
+    daemon: ServiceDaemon,
+    task: JoinHandle<()>,
+}
+
+impl std::fmt::Debug for Mdns {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Mdns").finish_non_exhaustive()
+    }
+}
+
+impl Drop for Mdns {
+    fn drop(&mut self) {
+        self.task.abort();
+        if let Err(e) = self.daemon.shutdown() {
+            tracing::warn!(error = %e, "mDNS did not stop");
+        }
+    }
+}
+
+/// Browses every mDNS service type advertised on the networks of `adapters`
+/// and reports resolved hosts.
+pub fn browse_mdns(adapters: &[IfInfo], tx: mpsc::Sender<Hit>) -> io::Result<Mdns> {
     let daemon = ServiceDaemon::new().map_err(io::Error::other)?;
-    let meta = daemon.browse(MDNS_META).map_err(io::Error::other)?;
+    match browse_on(&daemon, adapters, tx) {
+        Ok(task) => Ok(Mdns { daemon, task }),
+        Err(e) => {
+            let _ = daemon.shutdown();
+            Err(io::Error::other(e))
+        }
+    }
+}
+
+fn browse_on(
+    daemon: &ServiceDaemon,
+    adapters: &[IfInfo],
+    tx: mpsc::Sender<Hit>,
+) -> mdns_sd::Result<JoinHandle<()>> {
+    // By itself it would take in every network this PC joins, and ask there
+    // at once.
+    daemon.set_ip_check_interval(0)?;
+    daemon.disable_interface(IfKind::All)?;
+    let on: Vec<IfKind> = adapters
+        .iter()
+        .flat_map(|a| [IfKind::IndexV4(a.index), IfKind::IndexV6(a.index)])
+        .collect();
+    daemon.enable_interface(on)?;
+    let meta = daemon.browse(MDNS_META)?;
     let d = daemon.clone();
-    let task = tokio::spawn(async move {
+    Ok(tokio::spawn(async move {
         let mut types = HashSet::new();
         while let Ok(ev) = meta.recv_async().await {
             let ServiceEvent::ServiceFound(_, ty) = ev else {
@@ -68,38 +114,14 @@ pub fn spawn_mdns(tx: mpsc::Sender<Hit>) -> io::Result<(ServiceDaemon, JoinHandl
                 }
             });
         }
-    });
-    Ok((daemon, task))
+    }))
 }
 
-/// Sends an SSDP search every few seconds and reports responders.
-pub fn spawn_ssdp(tx: mpsc::Sender<Hit>) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(SSDP_EVERY);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tick.tick().await;
-            match ssdp_search().await {
-                Ok(found) => {
-                    for (ip, identity) in found {
-                        let hit = Hit {
-                            ip,
-                            identity,
-                            source: ObservationSource::Ssdp,
-                        };
-                        if tx.send(hit).await.is_err() {
-                            return;
-                        }
-                    }
-                }
-                Err(e) => tracing::debug!(error = %e, "ssdp search failed"),
-            }
-        }
-    })
-}
-
-async fn ssdp_search() -> io::Result<HashMap<IpAddr, Identity>> {
-    let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
+/// Searches for UPnP devices on the network of this PC's address `src`.
+pub async fn ssdp_search(src: Ipv4Addr) -> io::Result<HashMap<IpAddr, Identity>> {
+    let sock = UdpSocket::bind((src, 0)).await?;
+    // Multicast has its own choice of adapter.
+    SockRef::from(&sock).set_multicast_if_v4(&src)?;
     sock.send_to(M_SEARCH, SSDP_ADDR).await?;
     let mut found: HashMap<IpAddr, Identity> = HashMap::new();
     let mut buf = vec![0u8; 8 * 1024];
@@ -116,9 +138,9 @@ async fn ssdp_search() -> io::Result<HashMap<IpAddr, Identity>> {
     Ok(found)
 }
 
-/// Asks one host for its NetBIOS name table.
-pub async fn nbstat(ip: Ipv4Addr, txid: u16) -> Option<NbstatInfo> {
-    let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await.ok()?;
+/// Asks one host for its NetBIOS name table, from this PC's address `src`.
+pub async fn nbstat(ip: Ipv4Addr, src: Ipv4Addr, txid: u16) -> Option<NbstatInfo> {
+    let sock = UdpSocket::bind((src, 0)).await.ok()?;
     let target = SocketAddr::from((ip, 137));
     sock.send_to(&build_nbstat_query(txid), target).await.ok()?;
     let mut buf = [0u8; 1024];

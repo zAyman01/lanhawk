@@ -89,7 +89,7 @@ const device = (id: number, change: Partial<Device>): Device => ({
   ...change,
 });
 
-const HOME = { router: router(), wifi: wifi("wpa3"), devices: [device(1, {})], service: true };
+const HOME = { router: router(), wifi: wifi("wpa3"), devices: [device(1, {})], service: true, scan: "scanned" as const };
 
 function check(id: Check["id"], change: Partial<Parameters<typeof securityChecks>[0]>): Check | undefined {
   return securityChecks({ ...HOME, ...change }).find((c) => c.id === id);
@@ -100,6 +100,19 @@ test("a well-kept network has nothing to fix", () => {
   const levels = new Set(securityChecks(HOME).map((c) => c.level));
   assert.ok(!levels.has("bad") && !levels.has("warn") && !levels.has("unknown"));
   assert.equal(verdict(securityChecks(HOME)), "Nothing needs fixing.");
+});
+
+test("a network that is not scanned is not judged", () => {
+  for (const scan of ["waiting", "refused"] as const) {
+    // What was known from another network does not count here.
+    const checks = securityChecks({ ...HOME, devices: [device(1, { trusted: false })], scan });
+    assert.deepEqual(checks.map((c) => [c.id, c.level]), [
+      ["devices", "unknown"],
+      ["router", "unknown"],
+      ["wifi", "ok"],
+    ]);
+    assert.ok(checks.slice(0, 2).every((c) => c.text.includes("not scanned")));
+  }
 });
 
 test("Wi-Fi protection", () => {

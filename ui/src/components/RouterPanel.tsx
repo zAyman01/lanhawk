@@ -2,8 +2,10 @@ import { useState } from "react";
 import { Check, ExternalLink, Minus, RefreshCw } from "lucide-react";
 import { api, errorText } from "../api";
 import { span } from "../format";
+import { useScanState } from "../networks";
 import { ADAPTER_LABEL, useRouter } from "../router";
 import { routerName } from "../routerKinds";
+import { notScanned } from "../scanState";
 import { useHelperState } from "../store";
 import type { RouterStatus } from "../types";
 import { Button } from "./Button";
@@ -13,11 +15,25 @@ import { RouterLogin } from "./RouterLogin";
 export function RouterPanel() {
   const router = useRouter();
   const helper = useHelperState();
+  const blocked = notScanned(useScanState()) !== null;
   const [editing, setEditing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   if (helper.type === "fallback") {
     return <p className="text-sm text-muted">Router access needs the background service.</p>;
+  }
+  if (blocked) {
+    return (
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <p className="text-sm text-muted">This network is not scanned, so Lanhawk does not look at its router.</p>
+        <OpenRouterPage onError={setError} />
+        {error && (
+          <p role="alert" className="w-full text-sm text-bad">
+            {error}
+          </p>
+        )}
+      </div>
+    );
   }
   if (!router) return <div className="h-24 animate-pulse rounded bg-surface-2" />;
   if (!router.gateway) {

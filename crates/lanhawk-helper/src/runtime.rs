@@ -12,7 +12,7 @@ use lanhawk_core::Event;
 use lanhawk_ipc::win::{PIPE_NAME, bind};
 use lanhawk_metrics::probe::ProbeTargets;
 use lanhawk_metrics::speed::cloudflare::CloudflareServer;
-use lanhawk_scan::win::Scanner;
+use lanhawk_scan::win::{NetworkGate, Scanner};
 use lanhawk_scan::{DiscoveryEngine, ScanReport};
 use lanhawk_store::Store;
 use std::io;
@@ -21,10 +21,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, watch};
-use tokio::time::Instant;
 
-/// How often to check whether a sweep is due; the interval itself is a setting.
-const SCAN_CHECK: Duration = Duration::from_secs(5);
 const EVENT_BUFFER: usize = 1024;
 /// How long shutdown waits for a task that still has something to do.
 const STOP_GRACE: Duration = Duration::from_secs(5);
@@ -42,6 +39,7 @@ pub async fn run(
     tracing::info!(db = %db.display(), "store open");
 
     let settings = Arc::new(RwLock::new(store.settings().map_err(io::Error::other)?));
+    let gate = NetworkGate::new(store.network_answers().map_err(io::Error::other)?);
     let first_start = store.list_devices().map_err(io::Error::other)?.is_empty();
     let (events, _) = broadcast::channel(EVENT_BUFFER);
     let engine: SharedEngine = Arc::new(Mutex::new({
@@ -73,6 +71,7 @@ pub async fn run(
             settings.clone(),
             usage_state.clone(),
             router.clone(),
+            gate.clone(),
         )
         .with_updater(updater),
     );
@@ -81,8 +80,10 @@ pub async fn run(
     let mut ipc = tokio::spawn(listener.run(handlers.clone(), shutdown.clone()));
     tracing::info!(pipe = PIPE_NAME, "ipc listening");
 
-    let (scanner, mut partials) = Scanner::start().await?;
-    let scanner = Arc::new(scanner);
+    let mut networks = gate.subscribe();
+    let scanner = Arc::new(Scanner::new(gate.clone()));
+    // The first pings need the gateway.
+    scanner.look().await;
     let targets = {
         let (scanner, settings) = (scanner.clone(), settings.clone());
         move || {
@@ -100,13 +101,9 @@ pub async fn run(
         usage_state,
         shutdown.clone(),
     ));
-    let find_router = {
-        let scanner = scanner.clone();
-        move |last| router::find_gateway(scanner.gateways(), last)
-    };
     let router_task = tokio::spawn(router::run(
         Watcher::new(router, Lan, engine.clone(), settings.clone()),
-        find_router,
+        gate.clone(),
         shutdown.clone(),
     ));
     let mut background = vec![
@@ -132,35 +129,25 @@ pub async fn run(
             shutdown.clone(),
         )));
     }
-    // Sweeps run as their own task so partial reports and Stop are handled
-    // while a sweep (up to ~50 s on a /22) is in flight.
-    let (swept_tx, mut swept) = mpsc::channel::<ScanReport>(1);
-    let mut sweep_task: Option<tokio::task::JoinHandle<()>> = None;
-    let mut last_sweep: Option<Instant> = None;
-    let mut tick = tokio::time::interval(SCAN_CHECK);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let (reports_tx, mut reports) = mpsc::channel::<ScanReport>(64);
+    background.push({
+        let (scanner, settings) = (scanner.clone(), settings.clone());
+        let every = move || {
+            let s = settings.read().unwrap_or_else(|p| p.into_inner());
+            Duration::from_secs(s.scan_interval_secs.into())
+        };
+        tokio::spawn(async move { scanner.run(every, reports_tx).await })
+    });
     let result = loop {
         tokio::select! {
-            now = tick.tick() => {
-                let every = settings.read().unwrap_or_else(|p| p.into_inner()).scan_interval_secs;
-                // Asked every time: it also keeps the gateway up to date.
-                let joined = scanner.joined_network().await;
-                let due = joined
-                    || last_sweep.is_none_or(|t| now - t >= Duration::from_secs(every.into()));
-                if due && sweep_task.as_ref().is_none_or(|t| t.is_finished()) {
-                    last_sweep = Some(now);
-                    let (sc, tx) = (scanner.clone(), swept_tx.clone());
-                    sweep_task = Some(tokio::spawn(async move {
-                        let _ = tx.send(sc.sweep().await).await;
-                    }));
-                }
-            }
-            Some(report) = swept.recv() => {
-                tracing::debug!(found = report.observations.len(), "sweep done");
-                apply(&engine, &events, report, scanner.gateways()).await;
-            }
-            Some(report) = partials.recv() => {
-                apply(&engine, &events, report, scanner.gateways()).await;
+            report = reports.recv() => match report {
+                Some(report) => apply(&engine, &events, report, scanner.gateways()).await,
+                // Like the pipe below: a restart beats going on without it.
+                None => break Err(io::Error::other("the scanner ended")),
+            },
+            Ok(()) = networks.changed() => {
+                let now = networks.borrow_and_update().clone();
+                let _ = events.send(Event::Networks(now));
             }
             r = &mut ipc => {
                 // The pipe is gone: exit non-zero so the SCM restarts us
@@ -174,9 +161,6 @@ pub async fn run(
             }
         }
     };
-    if let Some(t) = sweep_task {
-        t.abort();
-    }
     // A last usage flush, and signing out of the router.
     tokio::join!(finish(usage_task), finish(router_task));
     for t in background {

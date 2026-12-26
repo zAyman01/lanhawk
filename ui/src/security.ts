@@ -3,6 +3,7 @@
 // `node --test` can run it.
 
 import { displayName } from "./devices.ts";
+import { notScanned, type ScanState } from "./scanState.ts";
 import type { Device, PortForward, RouterStatus, WifiSecurity, WifiStatus } from "./types";
 
 /** Worst first; "unknown" could not be checked. */
@@ -22,6 +23,8 @@ export interface Facts {
   devices: readonly Device[];
   /** The background service answers; only it knows the router. */
   service: boolean;
+  /** Without a scan nothing is known about the devices and the router. */
+  scan: ScanState;
 }
 
 /** Services made for a home network, not for strangers, by their TCP port. */
@@ -122,7 +125,8 @@ function wifiFinding(w: WifiStatus | null): Finding {
   };
 }
 
-function deviceFinding(devices: readonly Device[]): Finding {
+function deviceFinding(devices: readonly Device[], blocked: string | null): Finding {
+  if (blocked) return { level: "unknown", title: "Devices", text: blocked };
   if (devices.length === 0) {
     return { level: "unknown", title: "Devices", text: "No devices found yet." };
   }
@@ -238,17 +242,18 @@ function routerFindings(r: RouterStatus): (Check | null)[] {
 }
 
 /** Every check, worst first. */
-export function securityChecks({ router, wifi, devices, service }: Facts): Check[] {
+export function securityChecks({ router, wifi, devices, service, scan }: Facts): Check[] {
+  const blocked = notScanned(scan);
   const missing = !service
     ? "This needs the background service. Repair it from the banner above."
-    : !router || router.checking
+    : (blocked ?? (!router || router.checking
       ? "Lanhawk is still looking at your router."
       : !router.gateway
         ? "No router found. Connect this PC to a network first."
-        : null;
+        : null));
   const checks: (Check | null)[] = [
     { id: "wifi", ...wifiFinding(wifi) },
-    { id: "devices", ...deviceFinding(devices) },
+    { id: "devices", ...deviceFinding(devices, blocked) },
     ...(router && !missing ? routerFindings(router) : [{ id: "router", level: "unknown", title: "Router checks", text: missing! } as const]),
   ];
   return checks.filter((c) => c !== null).sort((a, b) => LEVELS.indexOf(a.level) - LEVELS.indexOf(b.level));

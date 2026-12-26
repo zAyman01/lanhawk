@@ -2,6 +2,7 @@ import { useEffect, useId } from "react";
 import { AutostartRow } from "../components/AutostartRow";
 import { Button } from "../components/Button";
 import { DataPlanSettings } from "../components/DataPlanSettings";
+import { NetworkSettings } from "../components/NetworkSettings";
 import { NotificationSettings } from "../components/NotificationSettings";
 import { card, Page } from "../components/Page";
 import { RouterPanel } from "../components/RouterPanel";
@@ -61,7 +62,7 @@ const ADAPTERS: readonly (readonly [AdapterKind | null, string])[] = [
 ];
 
 /** Groups other pages link to. */
-type GroupId = "router" | "data";
+type GroupId = "router" | "data" | "monitoring";
 
 function Group({ id, title, children }: { id?: GroupId; title: string; children: React.ReactNode }) {
   const heading = useId();
@@ -136,7 +137,8 @@ export function Settings({ view }: PageProps) {
           <DataPlanSettings />
         </Group>
 
-        <Group title="Monitoring">
+        <Group id="monitoring" title="Monitoring">
+          <NetworkSettings />
           <SettingSelect
             name="scan_interval_secs"
             label="Scan the network every"

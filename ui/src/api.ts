@@ -8,9 +8,11 @@ import type {
   Device,
   DeviceType,
   DeviceUsage,
+  GatewayInfo,
   HelperState,
   InternetUsage,
   LanEvent,
+  Network,
   Outage,
   PresenceInterval,
   RollupBucket,
@@ -67,6 +69,8 @@ export const api = {
   dataPlan: () => invoke<DataPlan>("data_plan"),
   /** Bytes the provider counted in this cycle; null goes back to Lanhawk's count. */
   setDataUsed: (used: number | null) => invoke<DataPlan>("set_data_used", { used }),
+  networks: () => invoke<Network[]>("networks"),
+  answerNetwork: (gateway: GatewayInfo, scan: boolean) => invoke<void>("answer_network", { gateway, scan }),
   routerStatus: () => invoke<RouterStatus>("router_status"),
   openRouterPage: () => invoke<void>("open_router_page"),
   setRouterCredentials: (credentials: RouterCredentials) =>

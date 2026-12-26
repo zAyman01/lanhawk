@@ -2571,6 +2571,7 @@ dependencies = [
  "lanhawk-core",
  "mdns-sd",
  "proptest",
+ "socket2",
  "tokio",
  "tracing",
  "windows 0.62.2",

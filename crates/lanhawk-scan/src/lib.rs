@@ -3,6 +3,7 @@
 mod engine;
 pub mod identity;
 pub mod netbios;
+pub mod network;
 pub mod oui;
 mod report;
 pub mod ssdp;

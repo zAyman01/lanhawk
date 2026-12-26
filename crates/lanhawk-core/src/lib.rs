@@ -4,6 +4,7 @@ pub mod device;
 pub mod event;
 pub mod mac;
 pub mod metrics;
+pub mod network;
 pub mod registry;
 pub mod router;
 pub mod settings;
@@ -22,6 +23,7 @@ pub use metrics::{
     OUTAGES_REPLY_MAX, Outage, OutageScope, PUBLIC_TARGETS, ROLLUPS_REPLY_MAX, RollupBucket,
     SAMPLES_REPLY_MAX, Sample, SampleKind, SampleRollup, TARGET_GATEWAY, TARGET_SYSTEM_DNS,
 };
+pub use network::{GatewayInfo, Network};
 pub use router::{
     AdapterKind, AdminPage, Capabilities, DetectedAdapter, DeviceUsage, DeviceUsageTick,
     PORT_FORWARD_TEXT_MAX, PORT_FORWARDS_MAX, PortForward, PortProtocol, ROUTER_SECRET_MAX,

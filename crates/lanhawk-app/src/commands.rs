@@ -4,9 +4,9 @@ use crate::backend::{AppBackend, HelperState};
 use crate::shell;
 use crate::update::{UpdateStatus, Updates};
 use lanhawk_core::{
-    Alert, AppId, DataPlan, Device, DeviceId, DeviceType, DeviceUsage, InternetUsage, Outage,
-    RollupBucket, RouterCredentials, RouterStatus, Sample, SampleRollup, Settings, SpeedTest,
-    Timestamp, UsagePoint, UsageRange, UsageSeries, UsageSummary,
+    Alert, AppId, DataPlan, Device, DeviceId, DeviceType, DeviceUsage, GatewayInfo, InternetUsage,
+    Network, Outage, RollupBucket, RouterCredentials, RouterStatus, Sample, SampleRollup, Settings,
+    SpeedTest, Timestamp, UsagePoint, UsageRange, UsageSeries, UsageSummary,
 };
 use lanhawk_ipc::{Command, Reply};
 use lanhawk_wifi::WifiStatus;
@@ -297,13 +297,32 @@ pub async fn router_status(b: Backend<'_>) -> Res<RouterStatus> {
     }
 }
 
+#[tauri::command]
+pub async fn networks(b: Backend<'_>) -> Res<Vec<Network>> {
+    match b.request(Command::Networks).await? {
+        Reply::Networks(n) => Ok(n),
+        r => Err(unexpected(r)),
+    }
+}
+
+#[tauri::command]
+pub async fn answer_network(b: Backend<'_>, gateway: GatewayInfo, scan: bool) -> Res<()> {
+    done(&b, Command::AnswerNetwork { gateway, scan }).await
+}
+
 /// Opens the router's own page in the browser.
 #[tauri::command]
 pub async fn open_router_page(app: AppHandle, b: Backend<'_>) -> Res<()> {
     let status = router_status(b).await?;
-    let gateway = status
-        .gateway
-        .ok_or("No router found on this network yet.")?;
+    // The user opens it, so this works on a network that is not scanned too.
+    let gateway = match status.gateway {
+        Some(ip) => ip,
+        None => tauri::async_runtime::spawn_blocking(lanhawk_scan::win::gateway)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("This PC is not connected to a router.")?
+            .into(),
+    };
     let page = shell::router_page(gateway, status.admin_page);
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.run_on_main_thread(move || {

@@ -1,5 +1,6 @@
 //! IP Helper wrappers: adapters, ARP sweep, neighbor table.
 
+use crate::network::Neighbor;
 use crate::subnet::{IfInfo, Ipv4Net};
 use lanhawk_core::Mac;
 use std::io;
@@ -7,6 +8,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
     FreeMibTable, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST,
@@ -14,7 +16,8 @@ use windows::Win32::NetworkManagement::IpHelper::{
 };
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::Networking::WinSock::{
-    AF_INET, NlnsDelay, NlnsProbe, NlnsReachable, NlnsStale, SOCKADDR, SOCKADDR_IN, SOCKET_ADDRESS,
+    AF_INET, NlnsDelay, NlnsPermanent, NlnsProbe, NlnsReachable, NlnsStale, SOCKADDR, SOCKADDR_IN,
+    SOCKET_ADDRESS,
 };
 
 /// IPv4 adapters with their addresses, default gateway and DNS servers.
@@ -123,26 +126,25 @@ pub async fn arp_sweep(
     concurrency: usize,
 ) -> Vec<(Ipv4Addr, Mac)> {
     let permits = Arc::new(Semaphore::new(concurrency));
-    let mut tasks = Vec::with_capacity(targets.len());
+    // Dropped with this future, which takes back what is not sent yet.
+    let mut tasks = JoinSet::new();
     for ip in targets.into_iter().filter(|ip| *ip != src) {
         // A burst of broadcasts drowns other traffic on Wi-Fi, including our
         // own pings, which then read as packet loss.
         tokio::time::sleep(ARP_SPACING).await;
         let permits = permits.clone();
-        tasks.push(tokio::spawn(async move {
+        tasks.spawn(async move {
             let _permit = permits.acquire_owned().await.ok()?;
             tokio::task::spawn_blocking(move || send_arp(ip, src))
                 .await
                 .ok()
                 .flatten()
                 .map(|mac| (ip, mac))
-        }));
+        });
     }
     let mut found = Vec::new();
-    for t in tasks {
-        if let Ok(Some(hit)) = t.await {
-            found.push(hit);
-        }
+    while let Some(done) = tasks.join_next().await {
+        found.extend(done.ok().flatten());
     }
     found
 }
@@ -165,17 +167,8 @@ pub fn send_arp(ip: Ipv4Addr, src: Ipv4Addr) -> Option<Mac> {
         .filter(Mac::is_unicast)
 }
 
-/// A row of the OS neighbor (ARP) cache.
-#[derive(Debug, Clone, Copy)]
-pub struct Neighbor {
-    pub if_index: u32,
-    pub ip: IpAddr,
-    pub mac: Mac,
-    /// Confirmed reachable just now, as opposed to a stale cache entry.
-    pub reachable: bool,
-}
-
-/// IPv4 neighbors the OS believes are reachable or recently were.
+/// IPv4 neighbors the OS believes are reachable or recently were, and those
+/// set by hand.
 pub fn neighbor_table() -> io::Result<Vec<Neighbor>> {
     let mut table: *mut MIB_IPNET_TABLE2 = std::ptr::null_mut();
     // SAFETY: on success the API allocates `table`; freed with FreeMibTable below.
@@ -188,7 +181,14 @@ pub fn neighbor_table() -> io::Result<Vec<Neighbor>> {
         let rows = std::slice::from_raw_parts(t.Table.as_ptr(), t.NumEntries as usize);
         let mut out = Vec::new();
         for r in rows {
-            let state_ok = [NlnsReachable, NlnsStale, NlnsDelay, NlnsProbe].contains(&r.State);
+            let state_ok = [
+                NlnsReachable,
+                NlnsStale,
+                NlnsDelay,
+                NlnsProbe,
+                NlnsPermanent,
+            ]
+            .contains(&r.State);
             if !state_ok || r.PhysicalAddressLength != 6 || r.Address.si_family != AF_INET {
                 continue;
             }
@@ -203,6 +203,9 @@ pub fn neighbor_table() -> io::Result<Vec<Neighbor>> {
                 ip: IpAddr::V4(ip),
                 mac,
                 reachable: r.State == NlnsReachable,
+                // Both fields of the union are the same kind of number.
+                confirmed: Duration::from_millis(r.ReachabilityTime.LastReachable.into()),
+                fixed: r.State == NlnsPermanent,
             });
         }
         FreeMibTable(table.cast());

@@ -21,13 +21,14 @@ To uninstall, use Windows **Settings > Apps**. Your history and saved router log
 Limits of v0.1.0:
 
 - **No automatic updates.** Install newer versions by running their installer over this one. Your data is kept.
-- **It scans every network this PC joins**, also at work or in a hotel, where scanning may not be allowed, and adds the devices it finds to your list. To prevent that, choose **Quit** in the tray menu and stop the Windows service **Lanhawk Helper** before you join.
+- **It scans every network this PC joins**, also at work or in a hotel, where scanning may not be allowed, and adds the devices it finds to your list. To prevent that, choose **Quit** in the tray menu and stop the Windows service **Lanhawk Helper** before you join. The next version asks first, see below.
 - **Data use per device** needs an OpenWrt router with `nlbwmon`. OpenWrt and SNMP support has been tested against recorded and simulated routers only, not real ones.
 
 ## New since v0.1.0
 
 In this source, not released yet. The reasons are in the [M6 design](docs/superpowers/specs/2026-12-23-m6-routers-activity-security-design.md), the checks in [docs/m6-acceptance.md](docs/m6-acceptance.md).
 
+- **It asks before it scans.** Lanhawk scans a network only after you allow it. It asks once per network and remembers the answer. After an update it asks about your home network too, and scanning pauses until you answer. Pings, speed tests and data use per app go on everywhere.
 - **More routers.** Logins for ASUS (ASUSWRT, Merlin), DD-WRT, FreshTomato, FRITZ!Box, MikroTik and ZTE beside OpenWrt and SNMP, each with the steps to prepare the router.
 - **Activity.** A year of alerts and internet outages, each outage with its length and whether the router or the connection behind it failed.
 - **Data plan.** A monthly limit, what is left per day, and a warning at 80% and at 100%.
@@ -112,8 +113,8 @@ UPnP also runs beside the other adapters and fills in what they lack. Logins are
 Live checks that need real hardware are `#[ignore]`d tests:
 
 ```powershell
-cargo test -p lanhawk-scan --test live -- --ignored --nocapture      # one sweep of the network
-cargo test -p lanhawk-router --test live -- --ignored --nocapture    # recognizes the router; sends no login
+cargo test -p lanhawk-scan --test live -- --ignored --nocapture      # one sweep of the network this PC is on, without asking
+cargo test -p lanhawk-router --test live -- --ignored --nocapture    # recognizes the router, without asking; sends no login
 cargo test -p lanhawk-metrics --test live -- --ignored --nocapture   # probes and a Cloudflare speed test
 cargo test -p lanhawk-wifi --test live -- --ignored --nocapture      # Wi-Fi snapshot
 # from an elevated terminal: ETW per-app usage

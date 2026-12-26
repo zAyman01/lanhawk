@@ -8,9 +8,11 @@ use crate::speed::SpeedControl;
 use crate::update::Updater;
 use crate::usage::UsageState;
 use lanhawk_core::{
-    DeviceId, Event, Settings, SpeedTrigger, Timestamp, TypeGuess, TypeSource, UsageSummary,
+    DeviceId, Event, GatewayInfo, Settings, SpeedTrigger, Timestamp, TypeGuess, TypeSource,
+    UsageSummary,
 };
 use lanhawk_ipc::{Command, IpcError, Reply};
+use lanhawk_scan::win::NetworkGate;
 use lanhawk_store::{Store, StoreError};
 use lanhawk_usage::{plan_cycle, range_start};
 use std::sync::{Arc, MutexGuard, RwLock};
@@ -26,11 +28,13 @@ pub struct Handlers {
     pub(crate) settings: Arc<RwLock<Settings>>,
     pub(crate) usage: Arc<UsageState>,
     router: Arc<RouterControl>,
+    gate: Arc<NetworkGate>,
     /// `None` in console mode: only the installed service can update itself.
     updater: Option<Updater>,
 }
 
 impl Handlers {
+    #[expect(clippy::too_many_arguments, reason = "all that commands work on")]
     pub fn new(
         engine: SharedEngine,
         events: broadcast::Sender<Event>,
@@ -39,6 +43,7 @@ impl Handlers {
         settings: Arc<RwLock<Settings>>,
         usage: Arc<UsageState>,
         router: Arc<RouterControl>,
+        gate: Arc<NetworkGate>,
     ) -> Self {
         Handlers {
             engine,
@@ -48,6 +53,7 @@ impl Handlers {
             settings,
             usage,
             router,
+            gate,
             updater: None,
         }
     }
@@ -93,6 +99,7 @@ impl Handlers {
                 self.router.detect();
                 Ok(Reply::Ok)
             }
+            Command::Networks => Ok(Reply::Networks(self.gate.networks())),
             Command::ApplyUpdate { path, signature } => match &self.updater {
                 Some(u) => u.apply(&path, &signature).map(|()| Reply::Ok),
                 None => Err(IpcError::Invalid(
@@ -115,6 +122,29 @@ impl Handlers {
                 ))
             }
         }
+    }
+
+    /// Saves the answer before anything is sent because of it.
+    fn answer_network(
+        &self,
+        eng: &mut Engine,
+        gateway: GatewayInfo,
+        scan: bool,
+    ) -> Result<Reply, IpcError> {
+        if !self.gate.is_here(gateway) {
+            return Err(IpcError::Invalid(
+                "this PC is not on that network now".into(),
+            ));
+        }
+        eng.registry_mut()
+            .set_network_answer(gateway, scan)
+            .map_err(map_err)?;
+        if scan {
+            // What is there already is no news.
+            eng.start_baseline(true);
+        }
+        self.gate.set_answer(gateway, scan);
+        Ok(Reply::Ok)
     }
 
     fn handle_store(&self, cmd: Command) -> Result<Reply, IpcError> {
@@ -267,7 +297,11 @@ impl Handlers {
                         .map_err(map_err)?,
                 )
             }
+            Command::AnswerNetwork { gateway, scan } => {
+                self.answer_network(&mut eng, gateway, scan)?
+            }
             Command::WakeDevice { .. }
+            | Command::Networks
             | Command::RouterStatus
             | Command::SetRouterCredentials(_)
             | Command::ClearRouterCredentials
@@ -360,8 +394,85 @@ mod tests {
             Arc::new(RwLock::new(Settings::default())),
             Arc::new(crate::usage::UsageState::default()),
             router,
+            NetworkGate::new(Default::default()),
         );
         (h, rx, ids[0], ids[1])
+    }
+
+    #[test]
+    fn an_answer_counts_only_for_a_network_this_pc_is_on() {
+        use lanhawk_scan::network::Neighbor;
+        use lanhawk_scan::subnet::{IfInfo, Ipv4Net};
+        let (h, _, _, _) = setup();
+        let ip = Ipv4Addr::new(192, 168, 1, 1);
+        let gateway = |last| GatewayInfo {
+            ip,
+            mac: Mac([2, 0, 0, 0, 0, last]),
+        };
+        let (here, elsewhere) = (gateway(1), gateway(2));
+        let adapter = IfInfo {
+            index: 1,
+            if_type: 71,
+            up: true,
+            mac: None,
+            ipv4: vec![Ipv4Net {
+                addr: Ipv4Addr::new(192, 168, 1, 9),
+                prefix: 24,
+            }],
+            gateway: Some(ip),
+            dns: vec![],
+            name: "Wi-Fi".into(),
+        };
+        let row = Neighbor {
+            if_index: 1,
+            ip: IpAddr::V4(ip),
+            mac: here.mac,
+            reachable: true,
+            confirmed: std::time::Duration::ZERO,
+            fixed: false,
+        };
+        h.gate.look(vec![adapter], &[row]);
+        let answer = |gateway, scan| h.handle(Command::AnswerNetwork { gateway, scan });
+        let scan = || match h.handle(Command::Networks) {
+            Ok(Reply::Networks(n)) => n[0].scan,
+            r => panic!("{r:?}"),
+        };
+        let saved = || {
+            let engine = h.engine();
+            let eng = engine.lock().unwrap();
+            eng.registry().network_answers().unwrap()
+        };
+        assert_eq!(scan(), None);
+        assert!(matches!(answer(elsewhere, true), Err(IpcError::Invalid(_))));
+        assert!(saved().is_empty());
+
+        assert_eq!(answer(here, true), Ok(Reply::Ok));
+        assert_eq!(scan(), Some(true));
+        assert_eq!(saved().get(&here), Some(&true));
+        // Whoever is there already raises no alert.
+        let events = h
+            .engine()
+            .lock()
+            .unwrap()
+            .apply(&ScanReport {
+                observations: vec![Observation {
+                    mac: "da:00:00:00:00:03".parse().unwrap(),
+                    ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 7)),
+                    hostname: None,
+                    vendor: None,
+                    type_hint: TypeGuess::UNKNOWN,
+                    source: ObservationSource::Arp,
+                }],
+                complete_sweep: true,
+                at: Timestamp(1),
+            })
+            .unwrap();
+        assert!(events.iter().any(|e| matches!(e, Event::NewDevice(_))));
+        assert!(!events.iter().any(|e| matches!(e, Event::Alert(_))));
+
+        assert_eq!(answer(here, false), Ok(Reply::Ok));
+        assert_eq!(scan(), Some(false));
+        assert_eq!(saved().get(&here), Some(&false));
     }
 
     #[test]

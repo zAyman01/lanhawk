@@ -109,8 +109,38 @@ App and interface:
   no outage.
 - Screen readers got no value for the share bars in the usage tables.
 
+## Asking before a scan
+
+Added after the review and checked on 2026-12-26
+([design](superpowers/specs/2026-12-25-ask-before-scanning-design.md)).
+
+CI gate: 554 Rust tests passed and 15 were ignored; 77 UI tests passed; the UI
+build, `fmt`, `clippy` and `cargo deny` passed. The Rust commands ran with
+`--offline`. Two UI texts changed after the full Rust run; the UI checks,
+`fmt`, `clippy` and the app's tests ran again after that.
+
+Tests with a recording network show that nothing is sent without a yes or after
+a no, that a no stops a running sweep and router poll, and that only the allowed
+one of two networks is scanned.
+
+Live, with debug builds and an empty database, on a Wi-Fi that was never
+allowed:
+
+| Check | Result |
+|---|---|
+| First start | the guide and the banner ask; no device listed; helper and app had no UDP or TCP socket open |
+| "Leave it alone" | the banner goes; Overview, Devices, Security, Settings and the status bar say the network is not scanned |
+| Helper stopped | the app keeps to the no and opens no UDP socket |
+| Helper started again | the no is still there |
+| App started without the helper | it asks; the no given there was saved by a helper that came back with an empty database |
+
+A fault found and fixed here: an answer changed while the helper was away lost
+against the helper's older one.
+
 ## Not checked
 
+- A yes on a real network, and the notification that asks while the window is
+  hidden.
 - Any login to a real router. Every adapter that needs one was tested only
   against test servers; the ASUS fixture is hand-made.
 - The scan, the router detection and the helper's memory after the review fixes.

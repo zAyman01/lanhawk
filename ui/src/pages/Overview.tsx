@@ -13,7 +13,9 @@ import { useDataPlan } from "../dataPlan";
 import { bps, bytes, ms } from "../format";
 import { bestInternet, health, lossText, sparkline } from "../health";
 import { seriesKey, targetLabel, useSeries } from "../metrics";
+import { useScanState } from "../networks";
 import type { Go, PageProps } from "../pages";
+import { notScanned } from "../scanState";
 import { verdict } from "../security";
 import { useSecurityChecks } from "../securityChecks";
 import { useDevices, useHelperState } from "../store";
@@ -127,13 +129,14 @@ function ThroughputCard() {
 function DevicesCard({ onOpen }: { onOpen: () => void }) {
   const devices = useDevices();
   const online = devices.filter((d) => d.online).length;
+  const blocked = notScanned(useScanState()) !== null;
   return (
     <button type="button" onClick={onOpen} className={`${card} text-left hover:bg-surface-2`}>
       <span className="text-sm text-muted">Devices online</span>
       <span className="mt-2 block text-3xl font-semibold tabular-nums">
         <TweenNumber value={online} format={(n) => `${Math.round(n ?? 0)}`} />
       </span>
-      <span className="mt-1 block text-sm text-muted">{devices.length} known</span>
+      <span className="mt-1 block text-sm text-muted">{blocked ? "This network is not scanned" : `${devices.length} known`}</span>
     </button>
   );
 }

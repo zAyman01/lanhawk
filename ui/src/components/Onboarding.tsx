@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
 import { Check, CircleDashed, Info, TriangleAlert, type LucideIcon } from "lucide-react";
 import { api, errorText } from "../api";
+import { useNetworks } from "../networks";
 import { setPrefs } from "../prefs";
+import { networkName } from "../scanState";
 import { useHelperState } from "../store";
 import type { HelperState, WifiStatus } from "../types";
 import { reloadWifi, useWifi } from "../wifi";
@@ -10,6 +12,7 @@ import { Button } from "./Button";
 import { DataPlanSettings } from "./DataPlanSettings";
 import { Dialog } from "./Dialog";
 import { fallbackText } from "./FallbackBanner";
+import { NetworkAnswer } from "./NetworkBanner";
 import { NotificationSettings } from "./NotificationSettings";
 import { RepairButton } from "./RepairButton";
 import { RouterPanel } from "./RouterPanel";
@@ -17,6 +20,7 @@ import { SpeedSchedule } from "./SpeedSchedule";
 
 const STEPS = [
   { title: "Welcome to Lanhawk", body: Welcome },
+  { title: "Your network", body: NetworkStep },
   { title: "Your router", body: RouterStep },
   { title: "Wi-Fi details", body: WifiStep },
   { title: "Data plan and speed tests", body: DataStep },
@@ -104,6 +108,45 @@ function Welcome() {
       </Status>
       {error && <p className="text-sm text-bad">{error}</p>}
       <AutostartRow />
+    </div>
+  );
+}
+
+const ANSWERED = {
+  yes: { tone: "good", text: "Lanhawk scans this network." },
+  no: { tone: "info", text: "Lanhawk leaves this network alone." },
+  open: { tone: "wait", text: "Is this your network?" },
+} satisfies Record<string, State>;
+
+function NetworkStep() {
+  const networks = useNetworks();
+  const [error, setError] = useState<string | null>(null);
+  return (
+    <div className="flex flex-col gap-4">
+      <p className="text-muted">
+        To find devices, Lanhawk asks every address on the network and looks at the router. Allow that only on a
+        network that is yours or that you may check, not at work or in a hotel. Lanhawk asks once for each network.
+      </p>
+      {networks?.length ? (
+        networks.map((n) => {
+          const { tone, text } = ANSWERED[n.scan === null ? "open" : n.scan ? "yes" : "no"];
+          return (
+            <Status key={`${n.gateway.mac} ${n.gateway.ip}`} tone={tone} text={`${text} (${networkName(n)})`}>
+              <NetworkAnswer network={n} onError={setError} />
+            </Status>
+          );
+        })
+      ) : (
+        <Status tone="wait" text="Looking for your network. Lanhawk asks here or in a banner as soon as it finds one." />
+      )}
+      {error && (
+        <p role="alert" className="text-sm text-bad">
+          {error}
+        </p>
+      )}
+      <p className="text-sm text-muted">
+        Pings, speed tests and data use per app work without this. You can change the answer in Settings.
+      </p>
     </div>
   );
 }

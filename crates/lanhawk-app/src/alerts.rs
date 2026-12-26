@@ -2,11 +2,13 @@
 //! the helper raised while the app was closed.
 
 use crate::backend::AppBackend;
+use crate::tray;
 use lanhawk_core::{
-    Alert, AlertKind, Device, DeviceId, Event, Outage, OutageScope, Settings, Timestamp,
+    Alert, AlertKind, Device, DeviceId, Event, GatewayInfo, Network, Outage, OutageScope, Settings,
+    Timestamp,
 };
 use lanhawk_ipc::{Command, Reply};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use tauri::AppHandle;
 use tauri_plugin_notification::NotificationExt;
@@ -116,32 +118,59 @@ fn toast(app: &AppHandle, title: &str, body: &str) {
 /// and says how things stand for the tray. The engine always emits the device
 /// event before its alert.
 #[derive(Debug, Default)]
-pub struct Known(Mutex<Facts>);
+pub struct Known {
+    facts: Mutex<Facts>,
+    /// The networks a toast has asked about since the app started.
+    asked: Mutex<HashSet<GatewayInfo>>,
+}
 
 #[derive(Debug, Default)]
 struct Facts {
     devices: HashMap<DeviceId, Device>,
     outage: Option<OutageScope>,
+    networks: Vec<Network>,
+}
+
+/// How things stand, for the tray icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Standing {
+    pub online: usize,
+    pub outage: Option<OutageScope>,
+    /// This PC is on a network that the user has not allowed to scan.
+    pub not_scanned: bool,
 }
 
 impl Known {
     fn lock(&self) -> std::sync::MutexGuard<'_, Facts> {
-        self.0.lock().unwrap_or_else(|p| p.into_inner())
+        self.facts.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Starts over from what a query returned.
-    pub fn replace(&self, devices: Vec<Device>, outages: &[Outage]) {
+    pub fn replace(&self, devices: Vec<Device>, outages: &[Outage], networks: Vec<Network>) {
         *self.lock() = Facts {
             devices: devices.into_iter().map(|d| (d.id, d)).collect(),
             outage: outages.iter().find(|o| o.end.is_none()).map(|o| o.scope),
+            networks,
         };
     }
 
-    /// How many devices are online, and what is down.
-    pub fn standing(&self) -> (usize, Option<OutageScope>) {
+    pub fn standing(&self) -> Standing {
         let facts = self.lock();
-        let online = facts.devices.values().filter(|d| d.online).count();
-        (online, facts.outage)
+        let networks = &facts.networks;
+        Standing {
+            online: facts.devices.values().filter(|d| d.online).count(),
+            outage: facts.outage,
+            not_scanned: !networks.is_empty() && networks.iter().all(|n| n.scan != Some(true)),
+        }
+    }
+
+    /// True once for each network that waits for the user's answer.
+    fn must_ask(&self) -> bool {
+        let facts = self.lock();
+        let mut asked = self.asked.lock().unwrap_or_else(|p| p.into_inner());
+        let open = facts.networks.iter().filter(|n| n.scan.is_none());
+        // Counted, so that every one of them is remembered.
+        open.filter(|n| asked.insert(n.gateway)).count() > 0
     }
 
     /// Records an event; returns the alert to toast, with its device.
@@ -160,6 +189,7 @@ impl Known {
                 facts.devices.remove(id);
             }
             Event::Outage(o) => facts.outage = o.end.is_none().then_some(o.scope),
+            Event::Networks(n) => facts.networks.clone_from(n),
             Event::Alert(a) => {
                 let device = a.device.and_then(|id| facts.devices.get(&id).cloned());
                 return Some((a.clone(), device));
@@ -174,6 +204,17 @@ impl Known {
             | Event::RouterStatus(_) => {}
         }
         None
+    }
+}
+
+/// Lanhawk waits for the user, who does not see the question in the window.
+pub fn ask_about_network(known: &Known, app: &AppHandle) {
+    if !tray::window_shown(app) && known.must_ask() {
+        toast(
+            app,
+            "Is this your network?",
+            "Lanhawk has not scanned it. Open Lanhawk to answer.",
+        );
     }
 }
 
@@ -218,6 +259,13 @@ async fn outages_now(backend: &AppBackend) -> Vec<Outage> {
         .await
     {
         Ok(Reply::Outages(o)) => o,
+        _ => vec![],
+    }
+}
+
+async fn list_networks(backend: &AppBackend) -> Vec<Network> {
+    match backend.request(Command::Networks).await {
+        Ok(Reply::Networks(n)) => n,
         _ => vec![],
     }
 }
@@ -312,7 +360,11 @@ where
 pub async fn learn(backend: &AppBackend) -> Vec<Device> {
     let devices = list_devices(backend).await;
     let outages = outages_now(backend).await;
-    backend.known().replace(devices.clone(), &outages);
+    let mut networks = list_networks(backend).await;
+    if backend.settle(&networks).await {
+        networks = list_networks(backend).await;
+    }
+    backend.known().replace(devices.clone(), &outages, networks);
     devices
 }
 
@@ -449,6 +501,33 @@ mod tests {
     }
 
     #[test]
+    fn a_network_without_an_answer_is_asked_about_once() {
+        let known = Known::default();
+        let network = |last, scan| Network {
+            gateway: GatewayInfo {
+                ip: Ipv4Addr::new(192, 168, 1, 1),
+                mac: Mac([2, 0, 0, 0, 0, last]),
+            },
+            adapters: vec!["Wi-Fi".into()],
+            scan,
+        };
+        let on = |networks: &[Network]| {
+            known.observe(&Event::Networks(networks.to_vec()));
+            (known.must_ask(), known.standing().not_scanned)
+        };
+        assert_eq!(on(&[]), (false, false));
+        assert_eq!(on(&[network(1, None)]), (true, true));
+        assert_eq!(on(&[network(1, None)]), (false, true));
+        assert_eq!(on(&[network(1, Some(false))]), (false, true));
+        assert_eq!(on(&[network(1, Some(true))]), (false, false));
+        // A second network next to an allowed one.
+        let both = [network(1, Some(true)), network(2, None)];
+        assert_eq!(on(&both), (true, false));
+        known.replace(vec![], &[], vec![]);
+        assert_eq!(on(&both), (false, false));
+    }
+
+    #[test]
     fn known_follows_devices_and_outages() {
         let known = Known::default();
         let outage = |end| Outage {
@@ -457,10 +536,14 @@ mod tests {
             end,
             scope: OutageScope::Router,
         };
-        known.replace(vec![device()], &[outage(Some(Timestamp(9)))]);
-        assert_eq!(known.standing(), (1, None));
-        known.replace(vec![device()], &[outage(None)]);
-        assert_eq!(known.standing(), (1, Some(OutageScope::Router)));
+        let standing = || {
+            let now = known.standing();
+            (now.online, now.outage)
+        };
+        known.replace(vec![device()], &[outage(Some(Timestamp(9)))], vec![]);
+        assert_eq!(standing(), (1, None));
+        known.replace(vec![device()], &[outage(None)], vec![]);
+        assert_eq!(standing(), (1, Some(OutageScope::Router)));
 
         known.observe(&Event::Outage(outage(Some(Timestamp(9)))));
         let second = Device {
@@ -468,11 +551,11 @@ mod tests {
             ..device()
         };
         known.observe(&Event::NewDevice(second));
-        assert_eq!(known.standing(), (2, None));
+        assert_eq!(standing(), (2, None));
 
         let (id, at) = (DeviceId(4), Timestamp(10));
         known.observe(&Event::DeviceLost { id, at });
-        assert_eq!(known.standing().0, 1);
+        assert_eq!(standing().0, 1);
 
         let named = |known: &Known| {
             let seen = known.observe(&Event::Alert(alert(AlertKind::NewDevice)));
@@ -492,9 +575,12 @@ mod tests {
             end: None,
             scope: OutageScope::Internet,
         }));
-        assert_eq!(backend.known().standing().1, Some(OutageScope::Internet));
+        assert_eq!(
+            backend.known().standing().outage,
+            Some(OutageScope::Internet)
+        );
         tauri::async_runtime::block_on(learn(&backend));
-        assert_eq!(backend.known().standing().1, None);
+        assert_eq!(backend.known().standing().outage, None);
     }
 
     #[test]

@@ -3,6 +3,7 @@ import { AnimatePresence, MotionConfig, motion } from "framer-motion";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { FallbackBanner } from "./components/FallbackBanner";
 import { NavRail } from "./components/NavRail";
+import { NetworkBanner } from "./components/NetworkBanner";
 import { Onboarding } from "./components/Onboarding";
 import { StatusBar } from "./components/StatusBar";
 import { pageTransition } from "./motion";
@@ -59,6 +60,7 @@ export function App() {
         <div className="flex min-w-0 flex-1 flex-col">
           <StatusBar go={open} />
           <FallbackBanner />
+          <NetworkBanner />
           <main
             ref={main}
             tabIndex={-1}

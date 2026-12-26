@@ -1,5 +1,6 @@
 //! Tray icon, window show/hide, and first-run autostart.
 
+use crate::alerts::Standing;
 use crate::backend::HelperState;
 use lanhawk_core::OutageScope;
 use std::sync::Mutex;
@@ -49,6 +50,12 @@ pub fn save_memory(app: &AppHandle, hidden: bool) {
     }
 }
 
+/// Whether the user can see the window.
+pub fn window_shown(app: &AppHandle) -> bool {
+    app.get_webview_window("main")
+        .is_some_and(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false))
+}
+
 pub fn show_main(app: &AppHandle) {
     save_memory(app, false);
     if let Some(w) = app.get_webview_window("main") {
@@ -89,14 +96,15 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
 }
 
 /// How things stand, for the tray icon.
-pub fn tooltip(helper: &HelperState, online: usize, outage: Option<OutageScope>) -> String {
-    let standing = match (helper, outage) {
-        (_, Some(OutageScope::Internet)) => "no internet connection".to_owned(),
-        (_, Some(OutageScope::Router)) => "the router does not answer".to_owned(),
+pub fn tooltip(helper: &HelperState, now: Standing) -> String {
+    let standing = match now.outage {
+        Some(OutageScope::Internet) => "no internet connection".to_owned(),
+        Some(OutageScope::Router) => "the router does not answer".to_owned(),
+        None if now.not_scanned => "this network is not scanned".to_owned(),
         // Nothing seen yet.
-        (_, None) if online == 0 => return "Lanhawk".to_owned(),
-        (_, None) if online == 1 => "1 device online".to_owned(),
-        (_, None) => format!("{online} devices online"),
+        None if now.online == 0 => return "Lanhawk".to_owned(),
+        None if now.online == 1 => "1 device online".to_owned(),
+        None => format!("{} devices online", now.online),
     };
     match helper {
         HelperState::Fallback { .. } => {
@@ -157,7 +165,28 @@ mod tests {
         let connected = HelperState::Connected {
             helper_version: "0.1.0".into(),
         };
-        let say = |online, outage| tooltip(&connected, online, outage);
+        let not_scanned = false;
+        let say = |online, outage| {
+            let now = Standing {
+                online,
+                outage,
+                not_scanned,
+            };
+            tooltip(&connected, now)
+        };
+        let not_scanned = |outage| {
+            let now = Standing {
+                online: 3,
+                outage,
+                not_scanned: true,
+            };
+            tooltip(&connected, now)
+        };
+        assert_eq!(not_scanned(None), "Lanhawk: this network is not scanned");
+        assert_eq!(
+            not_scanned(Some(OutageScope::Internet)),
+            "Lanhawk: no internet connection"
+        );
         assert_eq!(say(0, None), "Lanhawk");
         assert_eq!(say(1, None), "Lanhawk: 1 device online");
         assert_eq!(say(12, None), "Lanhawk: 12 devices online");
@@ -173,7 +202,13 @@ mod tests {
             reason: FallbackReason::NotRunning,
         };
         assert_eq!(
-            tooltip(&fallback, 2, None),
+            tooltip(
+                &fallback,
+                Standing {
+                    online: 2,
+                    ..Standing::default()
+                }
+            ),
             "Lanhawk: 2 devices online\nBackground service is not connected"
         );
     }

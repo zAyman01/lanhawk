@@ -1,6 +1,7 @@
 // The security checks, kept current by the stores they read.
 
 import { useEffect, useMemo } from "react";
+import { useScanState } from "./networks";
 import { useRouter } from "./router";
 import { securityChecks, type Check } from "./security";
 import { useDevices, useHelperState } from "./store";
@@ -11,6 +12,7 @@ export function useSecurityChecks(): Check[] {
   const router = useRouter();
   const wifi = useWifi();
   const devices = useDevices();
+  const scan = useScanState();
   const service = useHelperState().type !== "fallback";
 
   // Wi-Fi is pushed only in live mode. It may also change while the user is in
@@ -21,5 +23,5 @@ export function useSecurityChecks(): Check[] {
     return () => window.removeEventListener("focus", reloadWifi);
   }, []);
 
-  return useMemo(() => securityChecks({ router, wifi, devices, service }), [router, wifi, devices, service]);
+  return useMemo(() => securityChecks({ router, wifi, devices, service, scan }), [router, wifi, devices, service, scan]);
 }

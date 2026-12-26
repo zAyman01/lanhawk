@@ -3,17 +3,25 @@
 
 use lanhawk_core::registry::MemoryRegistry;
 use lanhawk_core::{
-    ByteCounts, DataSource, DeviceId, Event, InternetUsage, Settings, UsageSeries, UsageSummary,
+    ByteCounts, DataSource, DeviceId, Event, GatewayInfo, InternetUsage, Network, Settings,
+    UsageSeries, UsageSummary,
 };
 use lanhawk_ipc::{Command, Reply};
+use lanhawk_scan::win::NetworkGate;
 use lanhawk_scan::{DiscoveryEngine, ScanReport};
+use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub const NEEDS_SERVICE: &str = "Needs the background service. Repair it to save changes.";
 
 pub struct Fallback {
     engine: Mutex<DiscoveryEngine<MemoryRegistry>>,
+    /// Knows the answers the service told, and those given here, until the
+    /// app closes.
+    gate: Arc<NetworkGate>,
+    /// Answers given here that the service does not know yet.
+    given: Mutex<HashMap<GatewayInfo, bool>>,
 }
 
 impl std::fmt::Debug for Fallback {
@@ -26,12 +34,58 @@ impl Fallback {
     pub fn new() -> Self {
         Fallback {
             engine: Mutex::new(DiscoveryEngine::new(MemoryRegistry::default())),
+            gate: NetworkGate::new(Default::default()),
+            given: Mutex::default(),
         }
     }
 
-    /// The app takes over from the service: what is there by now is no news.
+    /// The app takes over from the service, or may scan from now on: what is
+    /// there by now is no news.
     pub fn start(&self) {
         self.lock().start_baseline(true);
+    }
+
+    pub fn gate(&self) -> &Arc<NetworkGate> {
+        &self.gate
+    }
+
+    fn answer_network(&self, gateway: GatewayInfo, scan: bool) -> Result<Reply, String> {
+        if !self.gate.is_here(gateway) {
+            return Err("This PC is not on that network now.".to_owned());
+        }
+        if scan {
+            self.start();
+        }
+        self.gate.set_answer(gateway, scan);
+        self.given().insert(gateway, scan);
+        Ok(Reply::Ok)
+    }
+
+    fn given(&self) -> std::sync::MutexGuard<'_, HashMap<GatewayInfo, bool>> {
+        self.given.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Remembers what the service says about these networks. Returns the
+    /// answers it has to be told: one given here is newer than its own.
+    pub fn settle(&self, networks: &[Network]) -> Vec<(GatewayInfo, bool)> {
+        let mut given = self.given();
+        let mut newer = Vec::new();
+        for n in networks {
+            match (given.get(&n.gateway), n.scan) {
+                (Some(&here), there) if there != Some(here) => newer.push((n.gateway, here)),
+                (_, Some(there)) => {
+                    given.remove(&n.gateway);
+                    self.gate.set_answer(n.gateway, there);
+                }
+                (_, None) => {}
+            }
+        }
+        newer
+    }
+
+    /// The service has taken this answer over.
+    pub fn told(&self, gateway: GatewayInfo) {
+        self.given().remove(&gateway);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, DiscoveryEngine<MemoryRegistry>> {
@@ -82,6 +136,8 @@ impl Fallback {
                 source: DataSource::ThisPc,
                 points: vec![],
             }),
+            Command::Networks => Reply::Networks(self.gate.networks()),
+            Command::AnswerNetwork { gateway, scan } => self.answer_network(gateway, scan)?,
             // Router logins are the service's; without it there is no adapter.
             Command::RouterStatus => Reply::RouterStatus(Box::default()),
             Command::SetLabel { .. }
@@ -162,6 +218,86 @@ mod tests {
         // The service ran in between and has reported this one.
         f.start();
         assert!(!alerts("da:00:00:00:00:09"));
+    }
+
+    #[test]
+    fn answers_about_networks_are_kept_in_memory() {
+        let f = Fallback::new();
+        let gateway = GatewayInfo {
+            ip: Ipv4Addr::new(192, 168, 1, 1),
+            mac: "da:00:00:00:00:01".parse().unwrap(),
+        };
+        let answer = |scan| f.handle(Command::AnswerNetwork { gateway, scan });
+        assert!(answer(true).is_err(), "not on that network");
+        assert_eq!(f.handle(Command::Networks), Ok(Reply::Networks(vec![])));
+
+        f.gate().look(
+            vec![lanhawk_scan::subnet::IfInfo {
+                index: 1,
+                if_type: 71,
+                up: true,
+                mac: None,
+                ipv4: vec![],
+                gateway: Some(gateway.ip),
+                dns: vec![],
+                name: "Wi-Fi".into(),
+            }],
+            &[lanhawk_scan::network::Neighbor {
+                if_index: 1,
+                ip: gateway.ip.into(),
+                mac: gateway.mac,
+                reachable: true,
+                confirmed: std::time::Duration::ZERO,
+                fixed: false,
+            }],
+        );
+        for scan in [true, false] {
+            assert_eq!(answer(scan), Ok(Reply::Ok));
+            let network = Network {
+                gateway,
+                adapters: vec!["Wi-Fi".into()],
+                scan: Some(scan),
+            };
+            assert_eq!(
+                f.handle(Command::Networks),
+                Ok(Reply::Networks(vec![network]))
+            );
+            assert_eq!(f.given().get(&gateway), Some(&scan));
+        }
+    }
+
+    #[test]
+    fn an_answer_given_here_is_newer_than_that_of_the_service() {
+        let f = Fallback::new();
+        let gateway = GatewayInfo {
+            ip: Ipv4Addr::new(192, 168, 1, 1),
+            mac: "da:00:00:00:00:01".parse().unwrap(),
+        };
+        let says = |scan| {
+            let adapters = vec!["Wi-Fi".into()];
+            f.settle(&[Network {
+                gateway,
+                adapters,
+                scan,
+            }])
+        };
+        // The service told its answer: remembered, and nothing to pass on.
+        assert_eq!(says(None), []);
+        assert_eq!(says(Some(true)), []);
+        assert_eq!(f.gate().answer(gateway), Some(true));
+        // One that the service has forgotten is asked again, not passed on.
+        assert_eq!(says(None), []);
+
+        // Changed here meanwhile: the service has to be told, until it knows.
+        f.given().insert(gateway, false);
+        f.gate().set_answer(gateway, false);
+        assert_eq!(says(None), [(gateway, false)]);
+        assert_eq!(says(Some(true)), [(gateway, false)]);
+        assert_eq!(f.gate().answer(gateway), Some(false));
+        f.told(gateway);
+        // From then on the service's answer is the newer one.
+        assert_eq!(says(Some(true)), []);
+        assert_eq!(f.gate().answer(gateway), Some(true));
     }
 
     #[test]

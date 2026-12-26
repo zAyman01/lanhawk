@@ -82,7 +82,8 @@ export type LanEvent =
   | { type: "router_status"; data: RouterStatus }
   | { type: "outage"; data: Outage }
   | { type: "internet_tick"; data: InternetTick }
-  | { type: "data_plan"; data: DataPlan };
+  | { type: "data_plan"; data: DataPlan }
+  | { type: "networks"; data: Network[] };
 
 export type FallbackReason =
   | { type: "not_running" }
@@ -366,6 +367,21 @@ export interface PortForward {
   internal_ip: string | null;
   description: string;
   enabled: boolean;
+}
+
+/** A network is known by its default gateway. */
+export interface GatewayInfo {
+  ip: string;
+  mac: string;
+}
+
+/** A network this PC is on now. */
+export interface Network {
+  gateway: GatewayInfo;
+  /** Names of this PC's adapters that connect to it. */
+  adapters: string[];
+  /** Whether the user lets Lanhawk scan it; null without an answer. */
+  scan: boolean | null;
 }
 
 export interface RouterStatus {

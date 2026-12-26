@@ -100,6 +100,8 @@ fn main() {
             commands::internet_usage,
             commands::data_plan,
             commands::set_data_used,
+            commands::networks,
+            commands::answer_network,
             commands::router_status,
             commands::open_router_page,
             commands::set_router_credentials,

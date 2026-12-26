@@ -14,7 +14,9 @@ import { TrustDialog } from "../components/TrustDialog";
 import { localStamp } from "../csv";
 import { DEVICE_FILTERS, displayName, matches, passes, type DeviceFilter } from "../devices";
 import { typeLabel } from "../format";
+import { useScanState } from "../networks";
 import type { PageProps } from "../pages";
+import { notScanned } from "../scanState";
 import { useDevices } from "../store";
 
 const VIEWS = [
@@ -22,7 +24,8 @@ const VIEWS = [
   { id: "list", label: "List" },
 ] as const;
 
-export function Devices({ view: start }: PageProps) {
+export function Devices({ go, view: start }: PageProps) {
+  const blocked = notScanned(useScanState());
   const devices = useDevices();
   const asked = DEVICE_FILTERS.find((f) => f.id === start)?.id;
   // A filter asked for by another page may match offline devices: the list has both.
@@ -69,7 +72,7 @@ export function Devices({ view: start }: PageProps) {
   return (
     <Page
       title="Devices"
-      text={looking ? "Everything on your network." : `${online} online, ${devices.length} known.`}
+      text={blocked ?? (looking ? "Everything on your network." : `${online} online, ${devices.length} known.`)}
       controls={
         <>
           <Segmented label="View" options={VIEWS} value={view} onChange={setView} />
@@ -131,7 +134,12 @@ export function Devices({ view: start }: PageProps) {
                 selectedId={selected}
                 onOpen={open}
                 empty={
-                  looking ? (
+                  blocked ? (
+                    <>
+                      Without a scan, no device shows as online.
+                      <Button onClick={() => go("settings", "monitoring")}>Scan settings</Button>
+                    </>
+                  ) : looking ? (
                     "Looking for devices…"
                   ) : (
                     <>
@@ -141,6 +149,11 @@ export function Devices({ view: start }: PageProps) {
                   )
                 }
               />
+            ) : blocked && looking ? (
+              <Notice>
+                {blocked}
+                <Button onClick={() => go("settings", "monitoring")}>Scan settings</Button>
+              </Notice>
             ) : looking || shown.length > 0 ? (
               <DeviceList devices={shown} selectedId={selected} onOpen={open} />
             ) : (

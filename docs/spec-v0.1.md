@@ -54,7 +54,7 @@ v0.1 is the free, open-source core: a signed Windows 11 installer that gives a u
 | Crate | Responsibility |
 |---|---|
 | `lanhawk-core` | Shared types (`Device`, `Sample`, `UsageRecord`, events, errors) and OS traits. No I/O. |
-| `lanhawk-scan` | Discovery: ARP sweep (`SendARP`), OS neighbor table, mDNS (`mdns-sd`), SSDP, NetBIOS name query, OUI vendor lookup (bundled table), type guess, Wake-on-LAN packets. |
+| `lanhawk-scan` | Discovery: ARP sweep (`SendARP`), OS neighbor table, mDNS (`mdns-sd`), SSDP, NetBIOS name query, OUI vendor lookup (bundled table), type guess, Wake-on-LAN packets. Its gate decides which networks may be scanned (4.1). |
 | `lanhawk-metrics` | ICMP ping (`IcmpSendEcho`), jitter/loss, DNS timing, gateway health, outage detection, speed test. |
 | `lanhawk-wifi` | Native WiFi API wrapper: current link and its protection, nearby networks, channel congestion. Used by the app only. |
 | `lanhawk-usage` | Per-app usage via ETW (`ferrisetw`), aggregated per executable. |
@@ -87,7 +87,7 @@ trait RouterAdapter: Send {
 
 `RouterReading::capabilities()` follows from which parts the router returned.
 
-- At startup and on network change: fingerprint the gateway, then use the adapter with a saved login, or else the most confident one that needs none. Manual override in Settings. Detection asks a small fixed set of ports, on the gateway only, and never sends a login: 22 (SSH banner), 80 and 443 (start page), 49000 (FRITZ!Box description), UDP 161 (SNMP `sysDescr` with `public`) and UDP 1900 (UPnP), then the port where UPnP says its description is.
+- At startup and on network change, on a network the user allowed (4.1): fingerprint the gateway, then use the adapter with a saved login, or else the most confident one that needs none. Manual override in Settings. Detection asks a small fixed set of ports, on the gateway only, and never sends a login: 22 (SSH banner), 80 and 443 (start page), 49000 (FRITZ!Box description), UDP 161 (SNMP `sysDescr` with `public`) and UDP 1900 (UPnP), then the port where UPnP says its description is.
 - The UI renders features from `capabilities()`; unsupported features are hidden, not greyed out with errors.
 - Write capabilities exist in the flags but no adapter implements them until v0.3.
 
@@ -112,11 +112,11 @@ Traffic counters are polled every 60 s; the store converts cumulative counters t
 - Data: `%ProgramData%\Lanhawk\lanhawk.db`, folder ACL: SYSTEM and Administrators only.
 - Router credentials and SSH keys: encrypted with DPAPI under the service account, in `%ProgramData%\Lanhawk\secrets\`. The app sends credentials once over IPC; they are never returned to it.
 - **IPC:** named pipe created with `PIPE_REJECT_REMOTE_CLIENTS`, ACL granting the installing user's SID and Administrators. On connect the helper checks the client token's SID. Protocol handshake carries protocol and app versions; a mismatch triggers repair or update. Fixed typed command set, no arbitrary execution:
-  - Queries: devices, device history, samples range, usage range (app, device or whole network), speed tests, adapter status, settings, alerts, outages, data plan.
-  - Mutations: label, pin, trust, type, merge, forget and wake devices, settings, router credentials, the provider's data figure, start or cancel speed test, set live mode (1 s probes while the Metrics page is visible), apply update.
+  - Queries: devices, device history, samples range, usage range (app, device or whole network), speed tests, adapter status, settings, alerts, outages, data plan, networks this PC is on.
+  - Mutations: label, pin, trust, type, merge, forget and wake devices, settings, whether to scan a network, router credentials, the provider's data figure, start or cancel speed test, set live mode (1 s probes while the Metrics page is visible), apply update.
   - Subscription: live event stream.
 - **Supervision:** on launch the app checks helper health and offers one-click repair (restart, or reinstall via the bundled installer) if broken.
-- **Fallback live mode:** if the helper is unavailable the app runs discovery and metrics collectors in-process (same crates) for a live view, with no history and no per-app usage, and shows a banner.
+- **Fallback live mode:** if the helper is unavailable the app runs discovery and metrics collectors in-process (same crates) for a live view, with no history and no per-app usage, and shows a banner. The user's answers about networks (4.1) hold here too: the app keeps in memory those the helper told it. An answer given in this mode lasts until the app closes. If the helper comes back first, it takes that answer over in place of its own.
 
 ### 3.4 Updates
 
@@ -138,7 +138,7 @@ Traffic counters are polled every 60 s; the store converts cumulative counters t
 | `meters`, `internet_hourly`, `internet_daily` | internet totals by local hour and day, per "meter": a router (by MAC) or this PC (M6) |
 | `outages` | start, end, scope `internet` or `router` (M6) |
 | `alerts` | ts, device or none, kind, value (outage length, share of the plan), shown flag (for alerts raised while no app is running) |
-| `settings` | key and value: the settings, and the user's correction of the data plan |
+| `settings` | key and value: the settings, and the user's correction of the data plan, and the answers about networks |
 
 - Device identity: primary key is an internal id; MAC is a unique attribute. A merge points the old entry at the surviving one and moves its history.
 - Retention defaults: raw samples 7 days, hourly 90 days, daily forever. Configurable.
@@ -146,14 +146,15 @@ Traffic counters are polled every 60 s; the store converts cumulative counters t
 
 ### 3.6 Eventing
 
-Collectors in the helper push typed events (`DeviceSeen`, `DeviceLost`, `NewDevice`, `DeviceUpdated`, `DevicesMerged`, `DeviceForgotten`, `Sample`, `SpeedTestProgress`, `SpeedTestDone`, `UsageTick`, `DeviceUsageTick`, `InternetTick`, `RouterStatus`, `Outage`, `DataPlan`, `Alert`) into the store and onto the IPC event stream. The app forwards them to the UI as Tauri events. UI state is a projection of events plus queries; no polling loops in the UI.
+Collectors in the helper push typed events (`DeviceSeen`, `DeviceLost`, `NewDevice`, `DeviceUpdated`, `DevicesMerged`, `DeviceForgotten`, `Sample`, `SpeedTestProgress`, `SpeedTestDone`, `UsageTick`, `DeviceUsageTick`, `InternetTick`, `RouterStatus`, `Outage`, `DataPlan`, `Networks`, `Alert`) into the store and onto the IPC event stream. The app forwards them to the UI as Tauri events. UI state is a projection of events plus queries; no polling loops in the UI.
 
 ## 4. Features
 
 ### 4.1 Discovery and device list
-- Active scan on start, on joining a network, and every 60 s (configurable); mDNS and SSDP listeners continuous. Scanning is limited to the PC's own subnet(s). An address that answered before is asked up to two more times when it stays silent, so one lost reply takes no device offline.
+- **Asking first (M6):** a network is scanned only after the user allowed it. It is known by the MAC and IP address of its default gateway, read from the Windows neighbor table; after a change of an adapter, only an entry that Windows has confirmed since counts. Without a yes there is no sweep, no mDNS, SSDP or NetBIOS, no router detection and no router login; pings, DNS lookups, speed tests and per-app usage go on. While the gateway is not known, scanning pauses and no device goes offline. With two networks at once, only adapters on an allowed one send. Windows' "public network" mark is not used, because new home networks get it too. Details: [design](superpowers/specs/2026-12-25-ask-before-scanning-design.md).
+- On an allowed network: active scan on start, on joining a network, and every 60 s (configurable); mDNS and SSDP listeners continuous. Scanning is limited to the PC's own subnet(s). An address that answered before is asked up to two more times when it stays silent, so one lost reply takes no device offline.
 - Per device: name, IP, MAC, vendor, type guess (phone, PC, TV, IoT, router...), online/offline, first seen, last seen. Private MACs (locally administered bit) are flagged. Type guesses are ranked by their source (maker, name, advertised service, gateway, user): a stronger source replaces a weaker one, never the other way round.
-- New device: notification and a "new" badge. The devices of the very first scan raise no alerts, and this PC is trusted from the start.
+- New device: notification and a "new" badge. The devices of the first complete scan after the user allowed a network raise no alerts, and this PC is trusted from the start.
 - Trust: trusted devices raise no alerts. An untrusted device raises an alert when it comes online, at most once per device per hour.
 - User can label, pin, trust, and merge devices, set their type, wake them (Wake-on-LAN), and forget those that are offline.
 - Acceptance: a device joining or leaving the LAN changes state in the UI within 15 s if it answers mDNS/SSDP, and within 60 s otherwise.
@@ -180,8 +181,8 @@ Collectors in the helper push typed events (`DeviceSeen`, `DeviceLost`, `NewDevi
 - Acceptance: downloading a known 1 GB file with one app is reported for that app within 5% of the file size plus protocol overhead (measured as the adapter byte counter delta over the same period).
 
 ### 4.5 Settings and onboarding
-- First run: welcome animation, helper health check, gateway detection with the chosen adapter shown, optional router credentials, Wi-Fi location permission request, speed test server notice, notification preferences.
-- Settings: scan interval, retention, theme, accent color, low-effects mode, router override and credentials, start at login (tray, default on), speed test schedule.
+- First run: welcome animation, helper health check, whether to scan this network, gateway detection with the chosen adapter shown, optional router credentials, Wi-Fi location permission request, speed test server notice, notification preferences.
+- Settings: whether to scan this network, scan interval, retention, theme, accent color, low-effects mode, router override and credentials, start at login (tray, default on), speed test schedule.
 - AI provider settings arrive in v0.2. `.env` (development) and Settings (installed users) both supply them; installed users' AI keys are stored in Windows Credential Manager. `.env.example` documents the variable names.
 
 ### 4.6 Tray and notifications
@@ -217,7 +218,7 @@ Quality bar: smooth, intentional, never janky. Target 60 fps on integrated graph
 - Names from the network never become spreadsheet formulas in an export.
 - Helper IPC: local-only pipe, ACL-restricted, client SID checked, fixed typed command set, inputs validated at the boundary.
 - Updates: signature verified by the helper, no downgrades.
-- Active scanning only on the PC's own subnet(s); no port scanning; no packet capture.
+- Active scanning only on the PC's own subnet(s), and only on a network the user allowed (4.1); no port scanning; no packet capture. Wake-on-LAN and "Open router page", which the user starts, work on every network.
 - v0.2+: when a cloud AI provider is selected, the UI states exactly what data is sent; users can restrict it to aggregated summaries; the local provider keeps everything on-device.
 - Dependencies pinned and audited (`cargo deny` in CI).
 
