@@ -2,7 +2,7 @@
 
 *Lanhawk*: a hawk watching over your LAN. A Rust desktop app for Windows 11 that sees everything on your network, measures it, and helps you manage and optimize it, with an AI agent (planned for v0.3) that proposes configuration changes for you to approve.
 
-Status: v0.1.0 is the first release. It has no AI features yet; those come in v0.2 (assistant) and v0.3 (agent). This source is ahead of the release: see [New since v0.1.0](#new-since-v010).
+Status: v0.1.1 is the latest release. It has no AI features yet; those come in v0.2 (assistant) and v0.3 (agent).
 
 - Requirements: [docs/requirements.md](docs/requirements.md)
 - v0.1 spec: [docs/spec-v0.1.md](docs/spec-v0.1.md)
@@ -12,30 +12,16 @@ Status: v0.1.0 is the first release. It has no AI features yet; those come in v0
 
 Needs 64-bit Windows 11.
 
-1. Download `Lanhawk_0.1.0_x64-setup.exe` from [Releases](https://github.com/zAyman01/lanhawk/releases).
+1. Download `Lanhawk_0.1.1_x64-setup.exe` from [Releases](https://github.com/zAyman01/lanhawk/releases).
 2. Run it and accept the administrator prompt; the installer sets up the background service. The installer is not signed, so SmartScreen may warn first: choose **More info**, then **Run anyway**.
 3. Lanhawk opens with a short setup guide. Closing the window keeps it in the tray; **Quit** in the tray menu exits the app, and the service keeps recording. The app also starts with Windows, which you can turn off in Settings.
 
 To uninstall, use Windows **Settings > Apps**. Your history and saved router logins stay in `%ProgramData%\Lanhawk`; delete that folder to remove them.
 
-Limits of v0.1.0:
+Limits of v0.1.1:
 
 - **No automatic updates.** Install newer versions by running their installer over this one. Your data is kept.
-- **It scans every network this PC joins**, also at work or in a hotel, where scanning may not be allowed, and adds the devices it finds to your list. To prevent that, choose **Quit** in the tray menu and stop the Windows service **Lanhawk Helper** before you join. The next version asks first, see below.
-- **Data use per device** needs an OpenWrt router with `nlbwmon`. OpenWrt and SNMP support has been tested against recorded and simulated routers only, not real ones.
-
-## New since v0.1.0
-
-In this source, not released yet. The reasons are in the [M6 design](docs/superpowers/specs/2026-12-23-m6-routers-activity-security-design.md), the checks in [docs/m6-acceptance.md](docs/m6-acceptance.md).
-
-- **It asks before it scans.** Lanhawk scans a network only after you allow it. It asks once per network and remembers the answer. After an update it asks about your home network too, and scanning pauses until you answer. Pings, speed tests and data use per app go on everywhere.
-- **More routers.** Logins for ASUS (ASUSWRT, Merlin), DD-WRT, FreshTomato, FRITZ!Box, MikroTik and ZTE beside OpenWrt and SNMP, each with the steps to prepare the router.
-- **Activity.** A year of alerts and internet outages, each outage with its length and whether the router or the connection behind it failed.
-- **Data plan.** A monthly limit, what is left per day, and a warning at 80% and at 100%.
-- **Security.** Checks of the Wi-Fi protection, open ports, the router's page and unknown devices, each with what to do about it.
-- **Devices.** Search, filters, your own device type, wake (Wake-on-LAN), forget, trust all, and better names and types.
-- **Latency history** for 30 days and a year, CSV export, a theme that follows Windows, Windows contrast themes, zoom with Ctrl and + or -, a tray tooltip with the current state, and one running copy of the app.
-- **Fixed.** Packet loss was shown too high, because Windows often stopped waiting for a reply too early; loss recorded before keeps its wrong value. The needle of the speed gauge never moved. The network health score could fall below zero. The device list and the map kept the processor busy without anyone using them.
+- **Router logins** have been tested against recorded and simulated routers only, not real hardware. Data use per device needs an OpenWrt router with `nlbwmon` or a MikroTik router with Kid Control.
 
 ## Vision
 
@@ -68,7 +54,7 @@ One beautiful window that answers: who is on my network, what are they using, ho
 ## Key decisions
 
 - **Router support is dynamic.** Lanhawk fingerprints the gateway, picks the best adapter, and shows only what that router supports. The adapters are listed under [Development](#development).
-- **Plug and play.** One installer sets up the app and a background service. The service keeps recording while the app is closed; the user never manages it. Single UAC prompt at install, silent updates after that (off in v0.1.0).
+- **Plug and play.** One installer sets up the app and a background service. The service keeps recording while the app is closed; the user never manages it. Single UAC prompt at install, silent updates after that (off in v0.1.1).
 - **No packet capture.** No Npcap, no traffic interception.
 - **Local and private.** All data stays on the PC. No telemetry.
 - **AI is pluggable via `.env`** (from v0.2; nothing reads these yet). `LANHAWK_AI_PROVIDER=ollama|gemini`, plus `GEMINI_API_KEY`, `GEMINI_MODEL`, `OLLAMA_HOST`, `OLLAMA_MODEL`. `.env` is gitignored; see `.env.example`. Embeddings follow the provider.
