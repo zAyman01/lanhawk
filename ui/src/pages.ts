@@ -27,6 +27,8 @@ export interface PageProps {
   go: Go;
   /** The view to start with; pages ignore what they do not know. */
   view?: string;
+  /** Opens the setup guide without resetting first-run persistence. */
+  onShowGuide?: () => void;
 }
 
 export interface PageLink {

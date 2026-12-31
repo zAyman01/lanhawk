@@ -1,5 +1,8 @@
+/** Surface framing without inner padding, for tables, maps and custom panels. */
+export const cardSurface = "rounded-card border border-line bg-surface shadow-card";
+
 /** The frame of a panel. */
-export const card = "rounded-card border border-line bg-surface p-5";
+export const card = `${cardSurface} p-5`;
 
 /** The look of text inputs and selects. */
 export const field =

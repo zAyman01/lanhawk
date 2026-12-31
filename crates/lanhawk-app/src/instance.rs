@@ -2,11 +2,15 @@
 //! the first one forward.
 
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use tauri::AppHandle;
 use windows::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, GetLastError, HANDLE, SetLastError, WAIT_OBJECT_0, WIN32_ERROR,
 };
-use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForSingleObject};
+use windows::Win32::System::Threading::{
+    CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+};
 use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
 use windows::core::{PCWSTR, w};
 
@@ -20,6 +24,28 @@ const NAME: PCWSTR = if cfg!(debug_assertions) {
 /// The running copy's claim: a named event that a second start sets.
 #[derive(Debug)]
 pub struct Instance(Option<OwnedHandle>);
+
+/// Lets an update shutdown drop the single-instance event cleanly before exit
+/// so the relaunched app never collides with the outgoing process.
+#[derive(Debug, Clone)]
+pub struct InstanceRelease {
+    stop: Option<Arc<OwnedHandle>>,
+    thread: Arc<Mutex<Option<JoinHandle<()>>>>,
+}
+
+impl InstanceRelease {
+    pub fn release(&self) {
+        if let Some(stop) = &self.stop {
+            // SAFETY: `stop` is an open manual-reset event owned by `self`.
+            unsafe {
+                let _ = SetEvent(HANDLE(stop.as_raw_handle()));
+            }
+        }
+        if let Some(handle) = self.thread.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            let _ = handle.join();
+        }
+    }
+}
 
 /// `None` when a copy runs already. It is asked to show its window, unless
 /// this start is a `quiet` one at sign-in.
@@ -60,16 +86,45 @@ fn claim_named(name: PCWSTR, quiet: bool) -> Option<Instance> {
 }
 
 impl Instance {
-    /// Shows the window whenever another start asks for it.
-    pub fn listen(self, app: AppHandle) {
-        std::thread::spawn(move || {
-            while self.asked(INFINITE) {
+    /// Shows the window whenever another start asks for it. Returns a handle
+    /// that stops the listener and releases the named event before exit.
+    pub fn listen(self, app: AppHandle) -> InstanceRelease {
+        // SAFETY: creates an unnamed manual-reset event owned by this process.
+        let stop = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
+            .ok()
+            // SAFETY: fresh handle owned by nobody else.
+            .map(|h| Arc::new(unsafe { OwnedHandle::from_raw_handle(h.0) }));
+        let stop_bg = stop.clone();
+        let thread = std::thread::spawn(move || {
+            let Some(event) = self.0 else { return };
+            loop {
+                let asked = match &stop_bg {
+                    Some(stop) => {
+                        let handles = [HANDLE(event.as_raw_handle()), HANDLE(stop.as_raw_handle())];
+                        // SAFETY: both handles stay open for the duration of the wait.
+                        let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+                        wait == WAIT_OBJECT_0
+                    }
+                    None => {
+                        // SAFETY: `event` stays open for the duration of the wait.
+                        let wait =
+                            unsafe { WaitForSingleObject(HANDLE(event.as_raw_handle()), INFINITE) };
+                        wait == WAIT_OBJECT_0
+                    }
+                };
+                if !asked {
+                    return;
+                }
                 crate::tray::show_main(&app);
             }
         });
+        InstanceRelease {
+            stop,
+            thread: Arc::new(Mutex::new(Some(thread))),
+        }
     }
 
-    /// Whether another start asked for the window within `wait_ms`.
+    #[cfg(test)]
     fn asked(&self, wait_ms: u32) -> bool {
         self.0.as_ref().is_some_and(|h| {
             // SAFETY: the event handle is open for as long as `self` lives.

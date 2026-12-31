@@ -5,6 +5,8 @@ import { bytes } from "../format";
 import type { UsageRange } from "../types";
 import { useUsageOf, type UsageKind } from "../usage";
 import { fillPoints, rangeBucket, rangeStart } from "../usageMath";
+import { cardSurface } from "./Page";
+import { Tooltip } from "./Tooltip";
 import { TrafficBars } from "./TrafficBars";
 import type { UsageRow } from "./UsageTable";
 
@@ -54,7 +56,7 @@ export function UsageDetail({ kind, row, range, onClose }: Props) {
       layoutId={`${kind}-${row.id}`}
       aria-label={`${row.name} usage`}
       onKeyDown={(e) => e.key === "Escape" && onClose()}
-      className="w-[420px] shrink-0 rounded-card border border-line bg-surface p-5"
+      className={`w-[420px] shrink-0 p-5 ${cardSurface}`}
     >
       <div className="flex items-start justify-between gap-3">
         <div className="flex min-w-0 items-center gap-3">
@@ -62,9 +64,9 @@ export function UsageDetail({ kind, row, range, onClose }: Props) {
           <div className="min-w-0">
             <h2 className="truncate font-medium">{row.name}</h2>
             {row.hint && (
-              <p className="truncate text-xs text-muted" title={row.hint}>
-                {row.hint}
-              </p>
+              <Tooltip content={row.hint} overflowOnly>
+                <p className="truncate text-xs text-muted">{row.hint}</p>
+              </Tooltip>
             )}
           </div>
         </div>

@@ -26,12 +26,14 @@ const EVENT_BUFFER: usize = 1024;
 /// How long shutdown waits for a task that still has something to do.
 const STOP_GRACE: Duration = Duration::from_secs(5);
 
-/// `updater` is `None` outside the installed service.
+/// `updater` is `None` outside the installed service. `on_ready` runs once the
+/// store is open and the IPC pipe is bound and listening.
 pub async fn run(
     data_dir: PathBuf,
     allowed_sid: String,
     mut shutdown: watch::Receiver<bool>,
     updater: Option<Updater>,
+    on_ready: impl FnOnce(),
 ) -> io::Result<()> {
     std::fs::create_dir_all(&data_dir)?;
     let db = data_dir.join("lanhawk.db");
@@ -79,6 +81,7 @@ pub async fn run(
     let listener = bind(PIPE_NAME, vec![allowed_sid])?;
     let mut ipc = tokio::spawn(listener.run(handlers.clone(), shutdown.clone()));
     tracing::info!(pipe = PIPE_NAME, "ipc listening");
+    on_ready();
 
     let mut networks = gate.subscribe();
     let scanner = Arc::new(Scanner::new(gate.clone()));

@@ -50,9 +50,28 @@ const installer = join(folder, name);
 if (!existsSync(installer)) fail(`${installer} does not exist`);
 run(`pnpm tauri signer sign "${installer}"`);
 
+const NOTES_MAX = 4096;
+
+/** Extracts the markdown body under `## <version>` in CHANGELOG.md, if any. */
+function releaseNotes(version) {
+  const path = join(root, "CHANGELOG.md");
+  if (!existsSync(path)) return undefined;
+  const text = readFileSync(path, "utf8").replace(/\r\n?/g, "\n");
+  const escaped = version.replaceAll(".", "\\.");
+  const heading = new RegExp(`^##\\s+v?${escaped}\\s*$`, "m").exec(text);
+  if (!heading) return undefined;
+  const rest = text.slice(heading.index + heading[0].length);
+  const next = /^##\s+/m.exec(rest);
+  const body = (next ? rest.slice(0, next.index) : rest).trim();
+  if (!body) return undefined;
+  return body.length > NOTES_MAX ? `${body.slice(0, NOTES_MAX - 1).trimEnd()}…` : body;
+}
+
+const notes = releaseNotes(version);
 const manifest = {
   version,
   pub_date: new Date().toISOString(),
+  ...(notes ? { notes } : {}),
   platforms: {
     "windows-x86_64": {
       signature: readFileSync(`${installer}.sig`, "utf8").trim(),

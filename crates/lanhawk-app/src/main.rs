@@ -25,7 +25,8 @@ fn main() {
         )
         .try_init();
 
-    let at_sign_in = std::env::args().any(|a| a == tray::MINIMIZED_ARG);
+    let update_failed = std::env::args().any(|a| a == update::UPDATE_FAILED_ARG);
+    let at_sign_in = !update_failed && std::env::args().any(|a| a == tray::MINIMIZED_ARG);
     let Some(instance) = instance::claim(at_sign_in) else {
         return;
     };
@@ -48,12 +49,17 @@ fn main() {
                     .state::<std::sync::Arc<backend::AppBackend>>()
                     .set_live(false);
                 tray::save_memory(window.app_handle(), true);
+                tray::notify_hidden_once(window.app_handle());
             }
         })
         .setup(move |app| {
+            let updates = update::Updates::new(update_failed);
+            app.manage(updates.clone());
+            let release = instance.listen(app.handle().clone());
+            app.manage(release);
             tray::build(app.handle())?;
             tray::init_autostart(app.handle());
-            instance.listen(app.handle().clone());
+            tray::configure_webview(app.handle());
             // The window starts hidden (tauri.conf.json).
             if at_sign_in {
                 tray::save_memory(app.handle(), true);
@@ -64,8 +70,6 @@ fn main() {
             app.manage(backend.clone());
             tauri::async_runtime::spawn(backend.clone().run(app.handle().clone()));
             tauri::async_runtime::spawn(wifi::watch(app.handle().clone(), backend.clone()));
-            let updates = update::Updates::new();
-            app.manage(updates.clone());
             tauri::async_runtime::spawn(updates.run(app.handle().clone(), backend));
             Ok(())
         })
@@ -116,6 +120,7 @@ fn main() {
             commands::update_status,
             commands::check_update,
             commands::install_update,
+            commands::open_release_page,
         ])
         .run(tauri::generate_context!())
         .expect("failed to run Lanhawk");

@@ -1,7 +1,7 @@
 //! Pipe server: local-only, ACL-restricted, client SID checked, versioned
 //! handshake, validated commands, optional live event stream.
 
-use super::security::{SecurityDescriptor, client_sid, current_user_sid, pipe_sddl};
+use super::security::{SecurityDescriptor, client_identity, current_user_sid, pipe_sddl};
 use crate::{
     ClientMsg, Command, IpcError, PROTOCOL_VERSION, Reply, ServerMsg, read_frame, validate,
     write_frame,
@@ -25,6 +25,10 @@ const OUTGOING_QUEUE: usize = 256;
 /// runtime, so implementations may block (e.g. on SQLite).
 pub trait Handler: Send + Sync + 'static {
     fn handle(&self, cmd: Command) -> Result<Reply, IpcError>;
+    /// Same as `handle`, also passing the connecting client's PID when known.
+    fn handle_from(&self, cmd: Command, _client_pid: Option<u32>) -> Result<Reply, IpcError> {
+        self.handle(cmd)
+    }
     fn subscribe(&self) -> broadcast::Receiver<Event>;
 }
 
@@ -117,21 +121,21 @@ async fn serve_client(
     handler: Arc<dyn Handler>,
     shutdown: watch::Receiver<bool>,
 ) {
-    let sid = client_sid(HANDLE(pipe.as_raw_handle()));
-    match &sid {
-        Ok(s) if allowed.iter().any(|a| a == s) => {}
+    let client_pid = match client_identity(HANDLE(pipe.as_raw_handle())) {
+        Ok((pid, sid)) if allowed.iter().any(|a| a == &sid) => pid,
         other => {
             tracing::warn!(client = ?other, "rejected pipe client");
             return;
         }
-    }
-    if let Err(e) = session(pipe, handler, shutdown).await {
+    };
+    if let Err(e) = session(pipe, client_pid, handler, shutdown).await {
         tracing::debug!(error = %e, "pipe client disconnected");
     }
 }
 
 async fn session(
     pipe: NamedPipeServer,
+    client_pid: u32,
     handler: Arc<dyn Handler>,
     mut shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
@@ -164,7 +168,7 @@ async fn session(
     // A failed write (a reply over the frame limit, a broken pipe) ends the
     // session, so the client sees the pipe close instead of waiting forever.
     let result = tokio::select! {
-        r = read_loop(&mut rd, handler, out_tx) => r,
+        r = read_loop(&mut rd, client_pid, handler, out_tx) => r,
         w = &mut writer => w.unwrap_or_else(|e| Err(io::Error::other(e))),
         _ = shutdown.changed() => Ok(()),
     };
@@ -184,6 +188,7 @@ async fn write_loop(
 
 async fn read_loop(
     rd: &mut ReadHalf<NamedPipeServer>,
+    client_pid: u32,
     handler: Arc<dyn Handler>,
     out: mpsc::Sender<ServerMsg>,
 ) -> io::Result<()> {
@@ -213,7 +218,7 @@ async fn read_loop(
             }
             Ok(cmd) => {
                 let h = handler.clone();
-                tokio::task::spawn_blocking(move || h.handle(cmd))
+                tokio::task::spawn_blocking(move || h.handle_from(cmd, Some(client_pid)))
                     .await
                     .unwrap_or(Err(IpcError::Internal))
             }

@@ -44,22 +44,31 @@ export function UpdateRow() {
     );
 
   const busy = state.type === "checking" || state.type === "downloading" || state.type === "installing";
+  const needsService = state.type === "available" && helper.type !== "connected";
   return (
     <>
       <SettingRow
         label={`Version ${update.current}`}
-        hint={<span aria-live="polite">{text(state)}</span>}
+        hint={
+          <span aria-live="polite">
+            {text(state)}
+            {needsService && " Connect the background service to install updates."}
+          </span>
+        }
         error={error}
       >
         {state.type === "available" ? (
-          <Button
-            look="primary"
-            // Only the service can install.
-            disabled={helper.type !== "connected"}
-            onClick={() => void run(api.installUpdate())}
-          >
-            Update now
-          </Button>
+          <div className="flex items-center gap-2">
+            <Button onClick={() => void run(api.openReleasePage(state.data.version))}>Release notes</Button>
+            <Button
+              look="primary"
+              // Only the service can install.
+              disabled={needsService}
+              onClick={() => void run(api.installUpdate())}
+            >
+              Update now
+            </Button>
+          </div>
         ) : (
           state.type !== "off" && (
             <Button disabled={busy} onClick={() => void run(api.checkUpdate())}>
@@ -68,6 +77,13 @@ export function UpdateRow() {
           )
         )}
       </SettingRow>
+      {state.type === "available" && state.data.notes && (
+        <div className="pb-3">
+          <div className="max-h-40 overflow-auto whitespace-pre-wrap select-text rounded-lg border border-line bg-surface-2 p-3 text-xs leading-relaxed text-muted">
+            {state.data.notes}
+          </div>
+        </div>
+      )}
       {state.type !== "off" && (
         <SettingSwitch
           name="check_updates"

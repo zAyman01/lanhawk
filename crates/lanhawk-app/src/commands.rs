@@ -427,10 +427,10 @@ pub fn open_location_settings() -> Res<()> {
     shell::open("ms-settings:privacy-location")
 }
 
-/// Re-registers the helper service via an elevation prompt. The backend's
-/// retry loop reconnects once it is running.
+/// Re-registers and restarts the helper service via an elevation prompt, waits
+/// for it to finish, and reconnects right away.
 #[tauri::command]
-pub fn repair_helper() -> Res<()> {
+pub async fn repair_helper(b: Backend<'_>) -> Res<()> {
     // Record this user as the one allowed on the pipe, whoever approves the
     // elevation prompt.
     let sid = lanhawk_ipc::win::current_user_sid().map_err(|e| e.to_string())?;
@@ -439,7 +439,11 @@ pub fn repair_helper() -> Res<()> {
     if !helper.exists() {
         return Err("The background service program is missing. Reinstall Lanhawk.".into());
     }
-    shell::run_elevated(&helper, &format!("repair --user-sid {sid}"))
+    let args = format!("repair --user-sid {sid}");
+    tauri::async_runtime::spawn_blocking(move || shell::run_elevated(&helper, &args))
+        .await
+        .map_err(|e| e.to_string())??;
+    b.reconnect_after_repair().await
 }
 
 #[tauri::command]
@@ -454,8 +458,25 @@ pub async fn check_update(app: AppHandle, u: State<'_, Arc<Updates>>) -> Res<()>
     Ok(())
 }
 
+/// Opens the GitHub release page for a specific version.
+#[tauri::command]
+pub async fn open_release_page(app: AppHandle, version: String) -> Res<()> {
+    let v: lanhawk_core::Version = version
+        .strip_prefix('v')
+        .unwrap_or(&version)
+        .parse()
+        .map_err(|_| "Not a valid version number.".to_owned())?;
+    let url = format!("{}{v}", crate::update::RELEASE_TAG_PREFIX);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.run_on_main_thread(move || {
+        let _ = tx.send(shell::open(&url));
+    })
+    .map_err(|e| e.to_string())?;
+    rx.await.map_err(|e| e.to_string())?
+}
+
 /// Downloads and installs the update found by the last check. On success the
-/// installer closes this app and the new helper reopens it.
+/// helper waits for this app to exit, replaces both binaries, and reopens it.
 #[tauri::command]
 pub async fn install_update(app: AppHandle, b: Backend<'_>, u: State<'_, Arc<Updates>>) -> Res<()> {
     u.install(&app, &b).await;

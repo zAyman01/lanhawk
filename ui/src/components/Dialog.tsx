@@ -49,7 +49,7 @@ export function Dialog({ title, onClose, keepOpen = false, className = "w-[28rem
       // Keys pressed here are not meant for the page behind.
       onKeyDown={(e) => e.stopPropagation()}
       onMouseDown={(e) => !keepOpen && e.target === e.currentTarget && onClose()}
-      className={`m-auto max-w-[calc(100vw-4rem)] rounded-card border border-line bg-surface p-0 text-fg shadow-2xl backdrop:bg-black/60 ${className}`}
+      className={`lh-dialog m-auto max-w-[calc(100vw-4rem)] rounded-card border border-line bg-surface p-0 text-fg shadow-popover backdrop:bg-black/60 ${className}`}
     >
       {/* Scrolls here, not in the dialog itself, where a press on the scroll bar would count as outside. */}
       <div className="flex max-h-[calc(100dvh-4rem)] flex-col overflow-auto p-6">

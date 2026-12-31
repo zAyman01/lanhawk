@@ -7,6 +7,7 @@ import { Button } from "./Button";
 import { CopyButton } from "./CopyButton";
 import { field } from "./Page";
 import { Segmented } from "./Segmented";
+import { Select } from "./Select";
 
 const SSH_WITH = [
   { id: "password", label: "Password" },
@@ -32,21 +33,13 @@ export function RouterLogin({ router, onSaved }: { router: RouterStatus; onSaved
         <label htmlFor={id} className="text-muted">
           Your router
         </label>
-        <select
+        <Select
           id={id}
           value={kind?.id ?? ""}
-          onChange={(e) => setKind(ROUTER_KINDS.find((k) => k.id === e.target.value) ?? null)}
-          className={field}
-        >
-          <option value="" disabled>
-            Choose…
-          </option>
-          {ROUTER_KINDS.map((k) => (
-            <option key={k.id} value={k.id}>
-              {k.label}
-            </option>
-          ))}
-        </select>
+          placeholder="Choose…"
+          options={ROUTER_KINDS.map((k) => ({ value: k.id, label: k.label }))}
+          onChange={(v) => setKind(ROUTER_KINDS.find((k) => k.id === v) ?? null)}
+        />
       </div>
       {kind ? (
         <LoginForm key={kind.id} kind={kind} plainPage={router.admin_page === "http"} onSaved={onSaved} />
@@ -199,12 +192,19 @@ function LoginForm({ kind, plainPage, onSaved }: { kind: RouterKind; plainPage: 
         )}
         {form === "snmp" && !community && (
           <>
-            <Field label="Authentication">
-              <select className={field} value={auth} onChange={(e) => setAuth(e.target.value as SnmpAuth)}>
-                <option value="sha256">SHA-256</option>
-                <option value="sha1">SHA-1</option>
-              </select>
-            </Field>
+            <FieldFor label="Authentication">
+              {(authId) => (
+                <Select
+                  id={authId}
+                  value={auth}
+                  options={[
+                    { value: "sha256" as SnmpAuth, label: "SHA-256" },
+                    { value: "sha1" as SnmpAuth, label: "SHA-1" },
+                  ]}
+                  onChange={setAuth}
+                />
+              )}
+            </FieldFor>
             <Field label="Privacy password (AES-128), if used">
               <input
                 type="password"
@@ -262,5 +262,23 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
       <span className="text-muted">{label}</span>
       {children}
     </label>
+  );
+}
+
+function FieldFor({
+  label,
+  children,
+}: {
+  label: string;
+  children: (id: string) => React.ReactNode;
+}) {
+  const id = useId();
+  return (
+    <div className="flex flex-col gap-1">
+      <label htmlFor={id} className="text-muted">
+        {label}
+      </label>
+      {children(id)}
+    </div>
   );
 }

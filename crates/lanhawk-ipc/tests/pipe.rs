@@ -272,3 +272,12 @@ async fn oversized_reply_closes_connection() {
     let r = c.request(cmd).await;
     assert!(matches!(r, Err(ClientError::Closed)), "{r:?}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an installed and running lanhawk-helper service"]
+async fn live_service_connects() {
+    let c = PipeClient::connect(lanhawk_ipc::win::PIPE_NAME, env!("CARGO_PKG_VERSION"))
+        .await
+        .expect("should connect to installed LocalSystem helper");
+    assert_eq!(c.helper_version(), env!("CARGO_PKG_VERSION"));
+}

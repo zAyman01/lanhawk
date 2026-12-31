@@ -4,6 +4,8 @@ import { ArrowDown, ArrowUp } from "lucide-react";
 import { bytes } from "../format";
 import type { ByteCounts } from "../types";
 import { total } from "../usageMath";
+import { cardSurface } from "./Page";
+import { Tooltip } from "./Tooltip";
 
 /** One app or device. */
 export interface UsageRow {
@@ -77,7 +79,7 @@ export function UsageTable({
     setSort((s) => (s.key === key ? { key, desc: !s.desc } : { key, desc: key !== "name" }));
 
   return (
-    <div className="overflow-hidden rounded-card border border-line bg-surface">
+    <div className={`overflow-hidden ${cardSurface}`}>
       <table className="w-full text-sm">
         <thead className="text-left text-muted">
           <tr className="border-b border-line">
@@ -135,9 +137,9 @@ export function UsageTable({
                   )}
                   <div className="flex min-w-0 items-center gap-3">
                     {a.icon}
-                    <span className="truncate" title={a.hint}>
-                      {a.name}
-                    </span>
+                    <Tooltip content={a.hint} overflowOnly>
+                      <span className="truncate">{a.name}</span>
+                    </Tooltip>
                   </div>
                 </td>
                 <td className="px-4 py-2 text-right tabular-nums">{bytes(a.bytes_in)}</td>

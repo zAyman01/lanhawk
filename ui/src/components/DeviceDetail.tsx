@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { motion } from "framer-motion";
 import { GitMerge, Pin, Power, ShieldCheck, Trash2, X } from "lucide-react";
 import { api, errorText } from "../api";
@@ -12,8 +12,10 @@ import { CopyButton } from "./CopyButton";
 import { Badge, OnlineDot } from "./DeviceList";
 import { Dialog } from "./Dialog";
 import { MergeDialog } from "./MergeDialog";
-import { field } from "./Page";
+import { cardSurface, field } from "./Page";
 import { PresenceTimeline } from "./PresenceTimeline";
+import { Select } from "./Select";
+import { Tooltip } from "./Tooltip";
 import { HistoryOf } from "./UsageDetail";
 
 const LABEL_MAX = 64;
@@ -33,6 +35,8 @@ export function DeviceDetail({
   onClose: () => void;
   onMerged: (into: number) => void;
 }) {
+  const nameId = useId();
+  const typeId = useId();
   const [label, setLabel] = useState(device.label ?? "");
   const [error, setError] = useState<string | null>(null);
   const [asking, setAsking] = useState<"merge" | "forget" | null>(null);
@@ -88,16 +92,16 @@ export function DeviceDetail({
       layoutId={`device-${device.id}`}
       aria-labelledby="detail-title"
       tabIndex={-1}
-      className="flex w-full flex-col gap-5 rounded-card border border-line bg-surface p-5 outline-none md:sticky md:top-6 md:max-h-[calc(100vh-6.5rem)] md:w-80 md:shrink-0 md:overflow-y-auto"
+      className={`flex w-full flex-col gap-5 p-5 outline-none md:sticky md:top-6 md:max-h-[calc(100vh-8.5rem)] md:w-80 md:shrink-0 md:overflow-y-auto ${cardSurface}`}
       onKeyDown={(e) => e.key === "Escape" && onClose()}
     >
       <header className="flex items-start gap-3">
         <div className="min-w-0 flex-1">
           <h2 id="detail-title" className="flex items-center gap-2 text-lg font-semibold">
             <OnlineDot online={device.online} />
-            <span className="truncate" title={name}>
-              {name}
-            </span>
+            <Tooltip content={name} overflowOnly>
+              <span className="truncate">{name}</span>
+            </Tooltip>
           </h2>
           <p className="mt-1 text-sm text-muted">
             {device.online ? "Online now" : `Last seen ${ago(device.last_seen)}`}
@@ -114,9 +118,12 @@ export function DeviceDetail({
       </header>
 
       <div className="grid gap-3 text-sm">
-        <label className="flex flex-col gap-1">
-          <span className="text-muted">Name</span>
+        <div className="flex flex-col gap-1">
+          <label htmlFor={nameId} className="text-muted">
+            Name
+          </label>
           <input
+            id={nameId}
             value={label}
             maxLength={LABEL_MAX}
             placeholder={device.hostname ?? device.vendor ?? device.mac}
@@ -125,24 +132,25 @@ export function DeviceDetail({
             onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
             className={field}
           />
-        </label>
-        <label className="flex flex-col gap-1">
-          <span className="text-muted">Type</span>
-          <select
-            value={device.type_by_user ? device.device_type : ""}
-            onChange={(e) => change(api.setDeviceType(device.id, (e.target.value || null) as DeviceType | null))}
-            className={field}
-          >
-            <option value="">
-              {device.type_by_user ? "Automatic" : `Automatic: ${typeLabel[device.device_type]}`}
-            </option>
-            {TYPES.map((t) => (
-              <option key={t} value={t}>
-                {typeLabel[t]}
-              </option>
-            ))}
-          </select>
-        </label>
+        </div>
+        <div className="flex flex-col gap-1">
+          <label htmlFor={typeId} className="text-muted">
+            Type
+          </label>
+          <Select
+            id={typeId}
+            value={device.type_by_user ? device.device_type : ("" as const)}
+            options={[
+              {
+                value: "" as const,
+                label: device.type_by_user ? "Automatic" : `Automatic: ${typeLabel[device.device_type]}`,
+              },
+              ...TYPES.map((t) => ({ value: t, label: typeLabel[t] })),
+            ]}
+            onChange={(v) => change(api.setDeviceType(device.id, v || null))}
+            className="w-full"
+          />
+        </div>
       </div>
 
       <div className="flex flex-wrap gap-2">
@@ -274,9 +282,9 @@ function Row({
     <>
       <dt className="text-muted">{k}</dt>
       <dd className="flex min-h-6 min-w-0 items-center gap-1.5">
-        <span className="truncate select-text" title={v ?? undefined}>
-          {v ?? "—"}
-        </span>
+        <Tooltip content={v} overflowOnly>
+          <span className="truncate select-text">{v ?? "—"}</span>
+        </Tooltip>
         {copy && v && <CopyButton text={v} what={copy} />}
         {children}
       </dd>

@@ -7,6 +7,7 @@ export function RepairButton({ onError }: { onError: (text: string | null) => vo
 
   const repair = async () => {
     setBusy(true);
+    onError(null);
     try {
       await api.repairHelper();
       onError(null);
@@ -24,7 +25,7 @@ export function RepairButton({ onError }: { onError: (text: string | null) => vo
       onClick={() => void repair()}
       className="rounded-lg border border-warn/50 px-3 py-1 text-sm font-medium text-warn hover:bg-warn/10 disabled:opacity-50"
     >
-      Repair
+      {busy ? "Repairing…" : "Repair"}
     </button>
   );
 }

@@ -1,4 +1,5 @@
 import { useEffect, useId } from "react";
+import { AccentPicker, ThemePicker } from "../components/AppearanceControls";
 import { AutostartRow } from "../components/AutostartRow";
 import { Button } from "../components/Button";
 import { DataPlanSettings } from "../components/DataPlanSettings";
@@ -6,29 +7,14 @@ import { NetworkSettings } from "../components/NetworkSettings";
 import { NotificationSettings } from "../components/NotificationSettings";
 import { card, Page } from "../components/Page";
 import { RouterPanel } from "../components/RouterPanel";
-import { Segmented } from "../components/Segmented";
 import { SettingRow, SettingSelect, Switch } from "../components/SettingRow";
 import { SpeedSchedule } from "../components/SpeedSchedule";
 import { UpdateRow } from "../components/UpdateRow";
 import type { PageProps } from "../pages";
-import { ACCENTS, setPrefs, usePrefs, type Accent } from "../prefs";
+import { setPrefs, usePrefs } from "../prefs";
 import { ADAPTER_LABEL } from "../router";
 import { useHelperState } from "../store";
 import type { AdapterKind } from "../types";
-
-const THEME_OPTIONS = [
-  { id: "system", label: "Same as Windows" },
-  { id: "dark", label: "Dark" },
-  { id: "light", label: "Light" },
-] as const;
-
-const ACCENT_LABEL: Record<Accent, string> = {
-  sky: "Sky",
-  violet: "Violet",
-  emerald: "Emerald",
-  amber: "Amber",
-  rose: "Rose",
-};
 
 const SCAN = [
   [30, "30 seconds"],
@@ -76,7 +62,7 @@ function Group({ id, title, children }: { id?: GroupId; title: string; children:
   );
 }
 
-export function Settings({ view }: PageProps) {
+export function Settings({ view, onShowGuide }: PageProps) {
   const prefs = usePrefs();
   const helper = useHelperState();
   const effects = useId();
@@ -102,15 +88,10 @@ export function Settings({ view }: PageProps) {
       >
         <Group title="Appearance">
           <SettingRow label="Theme">
-            <Segmented
-              label="Theme"
-              options={THEME_OPTIONS}
-              value={prefs.theme}
-              onChange={(theme) => setPrefs({ theme })}
-            />
+            <ThemePicker />
           </SettingRow>
           <SettingRow label="Accent color">
-            <AccentPicker value={prefs.accent} />
+            <AccentPicker />
           </SettingRow>
           <SettingRow
             id={effects}
@@ -168,37 +149,12 @@ export function Settings({ view }: PageProps) {
           <AutostartRow />
           <UpdateRow />
           <SettingRow label="First-run guide" hint="Go through the setup steps again.">
-            <Button onClick={() => setPrefs({ onboarded: false })}>Show guide</Button>
+            <Button onClick={() => (onShowGuide ? onShowGuide() : setPrefs({ onboarded: false }))}>
+              Show guide
+            </Button>
           </SettingRow>
         </Group>
       </Page>
     </div>
-  );
-}
-
-function AccentPicker({ value }: { value: Accent }) {
-  const name = useId();
-  return (
-    <fieldset className="flex gap-2">
-      <legend className="sr-only">Accent color</legend>
-      {ACCENTS.map((a) => (
-        <label
-          key={a}
-          title={ACCENT_LABEL[a]}
-          className="grid size-8 cursor-pointer place-items-center rounded-full border-2 border-transparent forced-color-adjust-none has-checked:border-fg has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-accent"
-        >
-          <input
-            type="radio"
-            name={name}
-            value={a}
-            checked={value === a}
-            onChange={() => setPrefs({ accent: a })}
-            className="sr-only"
-            aria-label={ACCENT_LABEL[a]}
-          />
-          <span className="size-5 rounded-full" style={{ background: `var(--accent-${a})` }} aria-hidden />
-        </label>
-      ))}
-    </fieldset>
   );
 }

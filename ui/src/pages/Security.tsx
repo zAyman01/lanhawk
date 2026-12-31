@@ -5,6 +5,7 @@ import { Button } from "../components/Button";
 import { card, Page } from "../components/Page";
 import { OpenRouterPage } from "../components/RouterPanel";
 import { SecurityShield } from "../components/SecurityShield";
+import { Tooltip } from "../components/Tooltip";
 import { deviceAt, displayName } from "../devices";
 import type { PageProps } from "../pages";
 import { useRouter } from "../router";
@@ -120,8 +121,10 @@ function Ports({ ports, devices }: { ports: readonly PortForward[]; devices: rea
                 <td className="py-2 pr-4 tabular-nums select-text">
                   {p.internal_ip ? `${p.internal_ip}:${p.internal_port}` : `Port ${p.internal_port}`}
                 </td>
-                <td className="max-w-56 truncate py-2 pr-4" title={p.description}>
-                  {p.description || "—"}
+                <td className="max-w-56 py-2 pr-4">
+                  <Tooltip content={p.description} overflowOnly>
+                    <span className="block truncate">{p.description || "—"}</span>
+                  </Tooltip>
                 </td>
                 <td className="py-2">{p.enabled ? "Open" : "Off"}</td>
               </tr>

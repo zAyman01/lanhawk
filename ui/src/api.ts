@@ -83,6 +83,7 @@ export const api = {
   updateStatus: () => invoke<UpdateStatus>("update_status"),
   checkUpdate: () => invoke<void>("check_update"),
   installUpdate: () => invoke<void>("install_update"),
+  openReleasePage: (version: string) => invoke<void>("open_release_page", { version }),
   appIcon,
 };
 

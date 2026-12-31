@@ -100,13 +100,22 @@ impl Handlers {
                 Ok(Reply::Ok)
             }
             Command::Networks => Ok(Reply::Networks(self.gate.networks())),
-            Command::ApplyUpdate { path, signature } => match &self.updater {
-                Some(u) => u.apply(&path, &signature).map(|()| Reply::Ok),
-                None => Err(IpcError::Invalid(
-                    "updates need the installed service".into(),
-                )),
-            },
+            Command::ApplyUpdate { path, signature } => self.apply_update(&path, &signature, None),
             other => self.handle_store(other),
+        }
+    }
+
+    fn apply_update(
+        &self,
+        path: &str,
+        signature: &str,
+        client_pid: Option<u32>,
+    ) -> Result<Reply, IpcError> {
+        match &self.updater {
+            Some(u) => u.apply(path, signature, client_pid).map(|()| Reply::Ok),
+            None => Err(IpcError::Invalid(
+                "updates need the installed service".into(),
+            )),
         }
     }
 
@@ -343,6 +352,15 @@ fn map_err(e: StoreError) -> IpcError {
 impl lanhawk_ipc::win::Handler for Handlers {
     fn handle(&self, cmd: Command) -> Result<Reply, IpcError> {
         Handlers::handle(self, cmd)
+    }
+
+    fn handle_from(&self, cmd: Command, client_pid: Option<u32>) -> Result<Reply, IpcError> {
+        match cmd {
+            Command::ApplyUpdate { path, signature } => {
+                self.apply_update(&path, &signature, client_pid)
+            }
+            other => Handlers::handle(self, other),
+        }
     }
 
     fn subscribe(&self) -> broadcast::Receiver<Event> {

@@ -38,8 +38,10 @@ pub fn choose_allowed_sid(
         (None, Some(cfg)) => cfg.allowed_user_sid,
         (None, None) => caller()?,
     };
-    // Shape check here; `bind` fully parses it. Keeps SDDL syntax out.
-    let well_formed = sid.starts_with("S-1-")
+    // Shape check here; `bind` fully parses it. Keeps SDDL syntax out, and
+    // rejects SYSTEM because `bind` requires a non-SYSTEM user SID.
+    let well_formed = sid != "S-1-5-18"
+        && sid.starts_with("S-1-")
         && sid[4..]
             .split('-')
             .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
@@ -253,14 +255,12 @@ mod tests {
 
     #[test]
     fn invalid_user_sid_rejected() {
-        assert!(
-            choose_allowed_sid(
-                Some("S-1-5-18;D:(A;;GA;;;WD)".into()),
-                None,
-                || Ok(B.into())
-            )
-            .is_err()
-        );
+        for bad in ["S-1-5-18;D:(A;;GA;;;WD)", "S-1-5-18"] {
+            assert!(
+                choose_allowed_sid(Some(bad.into()), None, || Ok(B.into())).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

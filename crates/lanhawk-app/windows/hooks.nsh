@@ -10,7 +10,10 @@
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
-  ExecWait '"$INSTDIR\lanhawk-helper.exe" install'
+  ExecWait '"$INSTDIR\lanhawk-helper.exe" install' $0
+  ${If} $0 != 0
+    DetailPrint "Warning: Lanhawk Helper setup exited with code $0."
+  ${EndIf}
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL

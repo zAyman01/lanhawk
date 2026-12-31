@@ -6,6 +6,7 @@ import { useWifi } from "../wifi";
 import { Button } from "./Button";
 import { card } from "./Page";
 import { Segmented } from "./Segmented";
+import { Tooltip } from "./Tooltip";
 
 const BANDS: readonly Band[] = ["2.4", "5", "6"];
 
@@ -109,24 +110,25 @@ function Congestion({ snap }: { snap: WifiSnapshot }) {
         {loads.map((l) => {
           const tone = l.channel === current ? "text-accent" : "text-muted";
           return (
-            <li
+            <Tooltip
               key={l.channel}
-              className="flex min-w-6 flex-1 flex-col items-center gap-1 text-[11px] tabular-nums"
-              title={`Channel ${l.channel}: ${l.others} other networks share its air time, the strongest at ${l.strongest_dbm} dBm`}
+              content={`Channel ${l.channel}: ${l.others} other networks share its air time, the strongest at ${l.strongest_dbm} dBm`}
             >
-              <span className="text-muted">
-                {l.others}
-                <span className="sr-only"> other networks on channel {l.channel}</span>
-              </span>
-              <span
-                className={`w-full rounded-t forced-color-adjust-none ${l.channel === current ? "bg-accent" : "bg-muted/60"}`}
-                style={{ height: `${(l.others / max) * 72}px` }}
-                aria-hidden
-              />
-              <span className={tone} aria-hidden>
-                {l.channel}
-              </span>
-            </li>
+              <li className="flex min-w-6 flex-1 flex-col items-center gap-1 text-[11px] tabular-nums">
+                <span className="text-muted">
+                  {l.others}
+                  <span className="sr-only"> other networks on channel {l.channel}</span>
+                </span>
+                <span
+                  className={`w-full rounded-t forced-color-adjust-none ${l.channel === current ? "bg-accent" : "bg-muted/60"}`}
+                  style={{ height: `${(l.others / max) * 72}px` }}
+                  aria-hidden
+                />
+                <span className={tone} aria-hidden>
+                  {l.channel}
+                </span>
+              </li>
+            </Tooltip>
           );
         })}
       </ul>

@@ -1,5 +1,7 @@
 import { ms, pct } from "../format";
 import { pingTargetsOf, seriesKey, targetLabel, useSeries } from "../metrics";
+import { cardSurface } from "./Page";
+import { Tooltip } from "./Tooltip";
 
 /** Latest RTT, jitter and 60 s loss per ping target. */
 export function ProbeTiles() {
@@ -11,10 +13,10 @@ export function ProbeTiles() {
         const s = list?.length ? list[list.length - 1]! : null;
         const lossy = (s?.loss ?? 0) > 0;
         return (
-          <li key={t} className="rounded-card border border-line bg-surface p-4">
-            <div className="truncate text-sm text-muted" title={t}>
-              {targetLabel(t)}
-            </div>
+          <li key={t} className={`p-4 ${cardSurface}`}>
+            <Tooltip content={t} overflowOnly>
+              <div className="truncate text-sm text-muted">{targetLabel(t)}</div>
+            </Tooltip>
             <div className="mt-1 text-2xl font-semibold tabular-nums">
               {s && s.ms === null ? <span className="text-bad">Lost</span> : ms(s?.ms ?? null)}
             </div>

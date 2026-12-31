@@ -18,7 +18,8 @@ pub const SHOWN: &str = "lanhawk://shown";
 
 pub const MINIMIZED_ARG: &str = "--minimized";
 const AUTOSTART_MARKER: &str = "autostart_initialized";
-const TRAY_ID: &str = "main";
+const TRAY_NOTICE_MARKER: &str = "tray_notice_shown";
+pub const TRAY_ID: &str = "main";
 /// The drawing made for small sizes; the window icon would blur when shrunk.
 const ICON: tauri::image::Image<'_> = tauri::include_image!("icons/32x32.png");
 
@@ -66,10 +67,58 @@ pub fn show_main(app: &AppHandle) {
     let _ = app.emit(SHOWN, ());
 }
 
+/// Disables WebView2 DevTools in release builds while preserving zoom hotkeys.
+pub fn configure_webview(app: &AppHandle) {
+    #[cfg(not(debug_assertions))]
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.with_webview(|view| {
+            // SAFETY: Tauri invokes this on the WebView2 owner thread.
+            let res = unsafe {
+                view.controller()
+                    .CoreWebView2()
+                    .and_then(|v| v.Settings())
+                    .and_then(|s| s.SetAreDevToolsEnabled(false))
+            };
+            if let Err(e) = res {
+                tracing::debug!(error = %e, "could not disable WebView2 DevTools");
+            }
+        });
+    }
+    #[cfg(debug_assertions)]
+    let _ = app;
+}
+
+/// Shows a one-time notice the first time closing the window hides to tray.
+pub fn notify_hidden_once(app: &AppHandle) {
+    use tauri_plugin_notification::NotificationExt;
+    let Ok(dir) = app.path().app_local_data_dir() else {
+        return;
+    };
+    let marker = dir.join(TRAY_NOTICE_MARKER);
+    if marker.exists() {
+        return;
+    }
+    let _ = std::fs::create_dir_all(&dir);
+    if std::fs::write(&marker, b"").is_ok() {
+        let _ = app
+            .notification()
+            .builder()
+            .title("Lanhawk stays in the tray")
+            .body("It keeps watching in the background. Right-click the tray icon to quit.")
+            .show();
+    }
+}
+
 pub fn build(app: &AppHandle) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "Open Lanhawk", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &quit])?;
+    let menu = if lanhawk_core::updates_enabled() {
+        let check =
+            MenuItem::with_id(app, "check_update", "Check for updates", true, None::<&str>)?;
+        Menu::with_items(app, &[&open, &check, &quit])?
+    } else {
+        Menu::with_items(app, &[&open, &quit])?
+    };
     TrayIconBuilder::with_id(TRAY_ID)
         .icon(ICON)
         .tooltip("Lanhawk")
@@ -77,6 +126,16 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, e| match e.id().as_ref() {
             "open" => show_main(app),
+            "check_update" => {
+                let handle = app.clone();
+                let updates = app
+                    .state::<std::sync::Arc<crate::update::Updates>>()
+                    .inner()
+                    .clone();
+                tauri::async_runtime::spawn(async move {
+                    updates.check_from_tray(&handle).await;
+                });
+            }
             // The helper service keeps running; only the app exits.
             "quit" => app.exit(0),
             _ => {}

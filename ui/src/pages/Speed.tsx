@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { api, errorText } from "../api";
 import { ExportButton } from "../components/ExportButton";
-import { card, Page } from "../components/Page";
+import { card, cardSurface, Page } from "../components/Page";
 import { SpeedGauge } from "../components/SpeedGauge";
 import { SpeedHistory } from "../components/SpeedHistory";
 import { SpeedSchedule } from "../components/SpeedSchedule";
@@ -11,7 +11,7 @@ import { gradeExplanation, gradeLabel, markStarted, useSpeedHistory, useSpeedRun
 import { useHelperState } from "../store";
 import type { SpeedTest } from "../types";
 
-const tile = "rounded-card border border-line bg-surface p-4";
+const tile = `${cardSurface} p-4`;
 
 function ResultCards({ t }: { t: SpeedTest }) {
   const cards: [string, string][] = [

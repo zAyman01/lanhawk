@@ -433,7 +433,7 @@ export type UpdateState =
   | { type: "idle" }
   | { type: "checking" }
   | { type: "up_to_date" }
-  | { type: "available"; data: { version: string } }
+  | { type: "available"; data: { version: string; notes: string | null } }
   | { type: "downloading"; data: { version: string; fraction: number | null } }
   | { type: "installing"; data: { version: string } }
   | { type: "failed"; data: { reason: string } };

@@ -13,6 +13,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows::Win32::System::RemoteDesktop::{
@@ -20,7 +21,8 @@ use windows::Win32::System::RemoteDesktop::{
     WTSQueryUserToken,
 };
 use windows::Win32::System::Threading::{
-    CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, PROCESS_INFORMATION, STARTUPINFOW,
+    CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, OpenProcess, PROCESS_INFORMATION,
+    PROCESS_SYNCHRONIZE, STARTUPINFOW, WaitForSingleObject,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 
@@ -29,6 +31,9 @@ const DIR: &str = "updates";
 /// Says the app was running when the update started.
 const RELAUNCH: &str = "relaunch";
 const APP_EXE: &str = "lanhawk-app.exe";
+const UPDATE_FAILED_ARG: &str = "--update-failed";
+/// Maximum time to wait for the app process to exit cleanly before spawning NSIS.
+const CLIENT_EXIT_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum UpdateError {
@@ -114,31 +119,38 @@ fn read_installer(path: &Path) -> io::Result<Vec<u8>> {
 #[derive(Debug)]
 pub struct Updater {
     dir: PathBuf,
+    user_sid: String,
     installing: Arc<AtomicBool>,
 }
 
 impl Updater {
-    pub fn new(data_dir: &Path) -> Updater {
+    pub fn new(data_dir: &Path, user_sid: String) -> Updater {
         Updater {
             dir: data_dir.join(DIR),
+            user_sid,
             installing: Arc::default(),
         }
     }
 
-    /// Verifies the installer at `path` and starts it. It then stops this
-    /// service, replaces the files and starts the new helper.
-    pub fn apply(&self, path: &str, signature: &str) -> Result<(), IpcError> {
+    /// Verifies the installer at `path`, stages it, and launches it after the
+    /// connecting app exits cleanly.
+    pub fn apply(
+        &self,
+        path: &str,
+        signature: &str,
+        client_pid: Option<u32>,
+    ) -> Result<(), IpcError> {
         if self.installing.swap(true, Ordering::SeqCst) {
             return Err(IpcError::Invalid("an update is already running".into()));
         }
-        let result = self.start(Path::new(path), signature);
+        let result = self.start(Path::new(path), signature, client_pid);
         if result.is_err() {
             self.installing.store(false, Ordering::SeqCst);
         }
         result
     }
 
-    fn start(&self, path: &Path, signature: &str) -> Result<(), IpcError> {
+    fn start(&self, path: &Path, signature: &str, client_pid: Option<u32>) -> Result<(), IpcError> {
         let invalid = |e: String| {
             tracing::warn!(error = %e, "update refused");
             IpcError::Invalid(e)
@@ -146,13 +158,13 @@ impl Updater {
         let bytes = read_installer(path).map_err(|e| invalid(e.to_string()))?;
         let version = verify(&bytes, signature, UPDATE_KEY, Version::current())
             .map_err(|e| invalid(e.to_string()))?;
-        self.run(&bytes, version).map_err(|e| {
+        self.run(&bytes, version, client_pid).map_err(|e| {
             tracing::error!(error = %e, "could not start the installer");
             IpcError::Internal
         })
     }
 
-    fn run(&self, bytes: &[u8], version: Version) -> io::Result<()> {
+    fn run(&self, bytes: &[u8], version: Version, client_pid: Option<u32>) -> io::Result<()> {
         // What was verified is what runs: the bytes go from memory into a
         // folder the user cannot write to.
         let _ = fs::remove_dir_all(&self.dir);
@@ -161,19 +173,40 @@ impl Updater {
         fs::write(&exe, bytes)?;
         let marker = self.dir.join(RELAUNCH);
         fs::write(&marker, [])?;
-        let mut child = std::process::Command::new(&exe)
-            .args(["/S", "/UPDATE"])
-            .spawn()?;
-        tracing::info!(%version, "installing update");
         let installing = self.installing.clone();
-        // Only an installer that failed early leaves this process alive.
+        let user_sid = self.user_sid.clone();
+        tracing::info!(%version, ?client_pid, "staged update; waiting for app exit");
         std::thread::spawn(move || {
-            let status = child.wait();
+            if let Some(pid) = client_pid {
+                wait_for_pid(pid, CLIENT_EXIT_WAIT);
+            }
+            let status = std::process::Command::new(&exe)
+                .args(["/S", "/UPDATE"])
+                .spawn()
+                .and_then(|mut child| child.wait());
+            // Only an installer that failed early leaves this process alive.
             tracing::error!(?status, "installer ended without replacing the helper");
             let _ = fs::remove_file(marker);
             installing.store(false, Ordering::SeqCst);
+            if let Err(e) = relaunch(&user_sid, Some(UPDATE_FAILED_ARG)) {
+                tracing::warn!(error = %e, "could not reopen the app after failed update");
+            }
         });
         Ok(())
+    }
+}
+
+/// Waits up to `timeout` for `pid` to exit before NSIS touches app files.
+fn wait_for_pid(pid: u32, timeout: Duration) {
+    // SAFETY: `OpenProcess` returns an owned handle on success, wrapped in
+    // `OwnedHandle` so it is always closed after `WaitForSingleObject`.
+    unsafe {
+        let Ok(raw) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else {
+            return;
+        };
+        let proc_handle = OwnedHandle::from_raw_handle(raw.0);
+        let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+        let _ = WaitForSingleObject(HANDLE(proc_handle.as_raw_handle()), ms);
     }
 }
 
@@ -183,7 +216,7 @@ pub fn finish(data_dir: &Path, user_sid: &str) {
     let dir = data_dir.join(DIR);
     // Removing the marker first means a crash here cannot loop.
     if fs::remove_file(dir.join(RELAUNCH)).is_ok() {
-        match relaunch(user_sid) {
+        match relaunch(user_sid, None) {
             Ok(()) => tracing::info!("app reopened after update"),
             Err(e) => tracing::warn!(error = %e, "could not reopen the app"),
         }
@@ -192,15 +225,25 @@ pub fn finish(data_dir: &Path, user_sid: &str) {
     let _ = fs::remove_dir_all(dir);
 }
 
+/// Returns the SID of the first active non-SYSTEM signed-in user session.
+pub fn active_user_sid() -> io::Result<String> {
+    active_sessions()?
+        .into_iter()
+        .filter_map(user_token)
+        .filter_map(|t| token_sid(&t).ok())
+        .find(|sid| sid != "S-1-5-18")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no signed-in user found"))
+}
+
 /// Starts the app in the session where `user_sid` is signed in.
-fn relaunch(user_sid: &str) -> io::Result<()> {
+fn relaunch(user_sid: &str, arg: Option<&str>) -> io::Result<()> {
     let exe = std::env::current_exe()?.with_file_name(APP_EXE);
     let token = active_sessions()?
         .into_iter()
         .filter_map(user_token)
         .find(|t| token_sid(t).is_ok_and(|sid| sid == user_sid))
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the user is not signed in"))?;
-    start_as(&token, &exe)
+    start_as(&token, &exe, arg)
 }
 
 fn active_sessions() -> io::Result<Vec<u32>> {
@@ -229,8 +272,13 @@ fn user_token(session: u32) -> Option<OwnedHandle> {
     }
 }
 
-fn start_as(token: &OwnedHandle, exe: &Path) -> io::Result<()> {
+fn start_as(token: &OwnedHandle, exe: &Path, arg: Option<&str>) -> io::Result<()> {
     let app = HSTRING::from(exe.as_os_str());
+    let mut cmd_line = arg.map(|flag| {
+        format!("\"{}\" {flag}\0", exe.display())
+            .encode_utf16()
+            .collect::<Vec<u16>>()
+    });
     let folder = exe
         .parent()
         .map(|p| HSTRING::from(p.as_os_str()))
@@ -251,7 +299,7 @@ fn start_as(token: &OwnedHandle, exe: &Path) -> io::Result<()> {
         let started = CreateProcessAsUserW(
             Some(token),
             &app,
-            None,
+            cmd_line.as_mut().map(|v| PWSTR(v.as_mut_ptr())),
             None,
             None,
             false,
@@ -370,14 +418,22 @@ mod tests {
     #[test]
     fn refused_update_can_be_retried() {
         let dir = tempfile::tempdir().unwrap();
-        let u = Updater::new(dir.path());
+        let u = Updater::new(dir.path(), "S-1-5-21-0".into());
         for _ in 0..2 {
             assert!(matches!(
-                u.apply(r"C:\does\not\exist.exe", SIG),
+                u.apply(r"C:\does\not\exist.exe", SIG, None),
                 Err(IpcError::Invalid(m)) if m != "an update is already running"
             ));
         }
         assert!(!dir.path().join(DIR).exists());
+    }
+
+    #[test]
+    fn embedded_update_key_is_valid_when_present() {
+        if lanhawk_core::updates_enabled() {
+            let text = decode(UPDATE_KEY).expect("update-key.pub must be base64 UTF-8");
+            PublicKey::decode(&text).expect("update-key.pub must be a valid minisign public key");
+        }
     }
 
     #[test]

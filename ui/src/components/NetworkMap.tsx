@@ -9,6 +9,8 @@ import { deviceAt, displayName } from "../devices";
 import type { Device } from "../types";
 import { cssVar } from "./Chart";
 import { DeviceIcon } from "./DeviceIcon";
+import { cardSurface } from "./Page";
+import { Tooltip } from "./Tooltip";
 
 const HEIGHT = 520;
 /** Room for a node and its name at the edge. */
@@ -52,7 +54,7 @@ export function NetworkMap({
   const more = online.length - MAP_MAX;
 
   return (
-    <div className="relative overflow-hidden rounded-card border border-line bg-surface" style={{ height: HEIGHT }}>
+    <div className={`relative overflow-hidden ${cardSurface}`} style={{ height: HEIGHT }}>
       <Links places={places} />
       <div className="absolute" style={{ inset: `${PAD_Y}px ${PAD_X}px` }}>
         <Node x={0} y={0}>
@@ -73,25 +75,26 @@ export function NetworkMap({
               if (!d) return null;
               return (
                 <Node key={p.id} x={p.x} y={p.y} as="li">
-                  <button
-                    type="button"
-                    onClick={() => onOpen(d.id)}
-                    aria-pressed={selectedId === d.id}
-                    title={`${displayName(d)}${d.ip ? ` (${d.ip})` : ""}`}
-                    className="group flex w-24 flex-col items-center gap-1 rounded-lg text-xs"
-                  >
-                    <span
-                      className={`grid place-items-center rounded-full border bg-surface-2 group-hover:border-accent group-hover:text-accent ${
-                        places.length > 32 ? "size-8" : "size-10"
-                      } ${selectedId === d.id ? "border-accent text-accent" : "border-line"}`}
+                  <Tooltip content={`${displayName(d)}${d.ip ? ` (${d.ip})` : ""}`}>
+                    <button
+                      type="button"
+                      onClick={() => onOpen(d.id)}
+                      aria-pressed={selectedId === d.id}
+                      className="group flex w-24 flex-col items-center gap-1 rounded-lg text-xs"
                     >
-                      <DeviceIcon type={d.device_type} className="size-4" />
-                    </span>
-                    {places.length <= 32 && (
-                      <span className="max-w-full truncate text-muted group-hover:text-fg">{displayName(d)}</span>
-                    )}
-                    {places.length > 32 && <span className="sr-only">{displayName(d)}</span>}
-                  </button>
+                      <span
+                        className={`grid place-items-center rounded-full border bg-surface-2 group-hover:border-accent group-hover:text-accent ${
+                          places.length > 32 ? "size-8" : "size-10"
+                        } ${selectedId === d.id ? "border-accent text-accent" : "border-line"}`}
+                      >
+                        <DeviceIcon type={d.device_type} className="size-4" />
+                      </span>
+                      {places.length <= 32 && (
+                        <span className="max-w-full truncate text-muted group-hover:text-fg">{displayName(d)}</span>
+                      )}
+                      {places.length > 32 && <span className="sr-only">{displayName(d)}</span>}
+                    </button>
+                  </Tooltip>
                 </Node>
               );
             })}

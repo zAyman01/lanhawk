@@ -6,6 +6,7 @@ import type { Device } from "../types";
 import { Button } from "./Button";
 import { OnlineDot } from "./DeviceList";
 import { Dialog } from "./Dialog";
+import { Tooltip } from "./Tooltip";
 
 interface Props {
   devices: readonly Device[];
@@ -42,9 +43,9 @@ export function TrustDialog({ devices, onDone, onClose }: Props) {
         {list.map((d) => (
           <li key={d.id} className="flex items-center gap-3 border-b border-line px-3 py-2 last:border-0">
             <OnlineDot online={d.online} />
-            <span className="flex-1 truncate" title={displayName(d)}>
-              {displayName(d)}
-            </span>
+            <Tooltip content={displayName(d)} overflowOnly>
+              <span className="flex-1 truncate">{displayName(d)}</span>
+            </Tooltip>
             <span className="text-muted tabular-nums">{d.ip}</span>
           </li>
         ))}

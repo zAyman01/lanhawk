@@ -20,6 +20,7 @@ use windows_service::{define_windows_service, service_dispatcher};
 pub const SERVICE_NAME: &str = "lanhawk-helper";
 const DISPLAY_NAME: &str = "Lanhawk Helper";
 const DESCRIPTION: &str = "Records your network's devices and history for Lanhawk.";
+const ERROR_SERVICE_MARKED_FOR_DELETE: i32 = 1072;
 
 define_windows_service!(ffi_service_main, service_main);
 
@@ -46,33 +47,46 @@ fn run_service() -> io::Result<()> {
     };
     let status =
         service_control_handler::register(SERVICE_NAME, handler).map_err(io::Error::other)?;
-    let set = |state, accept, code| {
+    let set = |state, accept, code, wait_hint| {
         let _ = status.set_service_status(ServiceStatus {
             service_type: ServiceType::OWN_PROCESS,
             current_state: state,
             controls_accepted: accept,
             exit_code: ServiceExitCode::Win32(code),
             checkpoint: 0,
-            wait_hint: Duration::default(),
+            wait_hint,
             process_id: None,
         });
     };
     set(
-        ServiceState::Running,
-        ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
+        ServiceState::StartPending,
+        ServiceControlAccept::empty(),
         0,
+        Duration::from_secs(15),
     );
 
     let dir = data_dir(None);
     let result = secure_data_dir(&dir)
         .and_then(|()| HelperConfig::load(&dir))
         .and_then(|cfg| {
-            update::finish(&dir, &cfg.allowed_user_sid);
+            let sid = cfg.allowed_user_sid.clone();
+            let finish_dir = dir.clone();
+            let on_ready = move || {
+                set(
+                    ServiceState::Running,
+                    ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
+                    0,
+                    Duration::default(),
+                );
+                update::finish(&finish_dir, &sid);
+            };
+            let updater = Updater::new(&dir, cfg.allowed_user_sid.clone());
             tokio::runtime::Runtime::new()?.block_on(runtime::run(
                 dir.clone(),
                 cfg.allowed_user_sid,
                 stop_rx,
-                Some(Updater::new(&dir)),
+                Some(updater),
+                on_ready,
             ))
         });
     if let Err(e) = &result {
@@ -83,12 +97,105 @@ fn run_service() -> io::Result<()> {
         ServiceState::Stopped,
         ServiceControlAccept::empty(),
         u32::from(result.is_err()),
+        Duration::default(),
     );
     result
 }
 
-/// Registers (or updates) and starts the service, recording the calling user
-/// as the one allowed on the pipe. Idempotent; also used for repair.
+fn is_marked_for_delete(err: &windows_service::Error) -> bool {
+    matches!(err, windows_service::Error::Winapi(e) if e.raw_os_error() == Some(ERROR_SERVICE_MARKED_FOR_DELETE))
+}
+
+fn stop_and_wait(service: &windows_service::service::Service) -> io::Result<()> {
+    let current = service
+        .query_status()
+        .map_err(io::Error::other)?
+        .current_state;
+    if current == ServiceState::Stopped {
+        return Ok(());
+    }
+    if current != ServiceState::StopPending
+        && let Err(e) = service.stop()
+    {
+        if service
+            .query_status()
+            .map_err(io::Error::other)?
+            .current_state
+            == ServiceState::Stopped
+        {
+            return Ok(());
+        }
+        return Err(io::Error::other(e));
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if service
+            .query_status()
+            .map_err(io::Error::other)?
+            .current_state
+            == ServiceState::Stopped
+        {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "timed out waiting for the service to stop",
+    ))
+}
+
+fn start_and_wait(service: &windows_service::service::Service) -> io::Result<()> {
+    service.start::<&str>(&[]).map_err(io::Error::other)?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        let status = service.query_status().map_err(io::Error::other)?;
+        match status.current_state {
+            ServiceState::Running => return Ok(()),
+            ServiceState::Stopped => {
+                return Err(io::Error::other(format!(
+                    "service stopped during startup (exit code {:?})",
+                    status.exit_code
+                )));
+            }
+            _ => std::thread::sleep(Duration::from_millis(200)),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "timed out waiting for the service to start",
+    ))
+}
+
+fn open_or_create_service(
+    manager: &ServiceManager,
+    info: &ServiceInfo,
+    access: ServiceAccess,
+) -> io::Result<windows_service::service::Service> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match manager.open_service(SERVICE_NAME, access) {
+            Ok(service) => match service.change_config(info) {
+                Ok(()) => return Ok(service),
+                Err(e) if is_marked_for_delete(&e) && Instant::now() < deadline => {
+                    drop(service);
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                Err(e) => return Err(io::Error::other(e)),
+            },
+            Err(_) => match manager.create_service(info, access) {
+                Ok(service) => return Ok(service),
+                Err(e) if is_marked_for_delete(&e) && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                Err(e) => return Err(io::Error::other(e)),
+            },
+        }
+    }
+}
+
+/// Registers (or updates), restarts, and waits for the service, recording the
+/// allowed user on the pipe. Idempotent; also used for repair.
 pub fn install(user_sid: Option<String>) -> io::Result<()> {
     let manager = ServiceManager::local_computer(
         None::<&str>,
@@ -107,16 +214,12 @@ pub fn install(user_sid: Option<String>) -> io::Result<()> {
         account_name: None, // LocalSystem
         account_password: None,
     };
-    let access = ServiceAccess::QUERY_STATUS | ServiceAccess::START | ServiceAccess::CHANGE_CONFIG;
-    let service = match manager.open_service(SERVICE_NAME, access) {
-        Ok(s) => {
-            s.change_config(&info).map_err(io::Error::other)?;
-            s
-        }
-        Err(_) => manager
-            .create_service(&info, access)
-            .map_err(io::Error::other)?,
-    };
+    let access = ServiceAccess::QUERY_STATUS
+        | ServiceAccess::START
+        | ServiceAccess::STOP
+        | ServiceAccess::CHANGE_CONFIG;
+    let service = open_or_create_service(&manager, &info, access)?;
+    stop_and_wait(&service)?;
     service
         .set_description(DESCRIPTION)
         .map_err(io::Error::other)?;
@@ -141,19 +244,19 @@ pub fn install(user_sid: Option<String>) -> io::Result<()> {
     let dir = data_dir(None);
     secure_data_dir(&dir)?;
     let existing = HelperConfig::load(&dir).ok();
-    HelperConfig {
-        allowed_user_sid: choose_allowed_sid(user_sid, existing, current_user_sid)?,
-    }
-    .save(&dir)?;
+    let caller = || {
+        let sid = current_user_sid()?;
+        if sid == "S-1-5-18" {
+            update::active_user_sid()
+        } else {
+            Ok(sid)
+        }
+    };
+    let allowed_user_sid = choose_allowed_sid(user_sid, existing, caller)?;
+    HelperConfig { allowed_user_sid }.save(&dir)?;
 
-    if service
-        .query_status()
-        .map_err(io::Error::other)?
-        .current_state
-        != ServiceState::Running
-    {
-        service.start::<&str>(&[]).map_err(io::Error::other)?;
-    }
+    start_and_wait(&service)?;
+    tracing::info!("{DISPLAY_NAME} installed and running.");
     println!("{DISPLAY_NAME} installed and running.");
     Ok(())
 }
@@ -169,25 +272,17 @@ pub fn uninstall() -> io::Result<()> {
         println!("{DISPLAY_NAME} is not installed.");
         return Ok(());
     };
-    if service
-        .query_status()
-        .map_err(io::Error::other)?
-        .current_state
-        != ServiceState::Stopped
-    {
-        let _ = service.stop();
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while Instant::now() < deadline
-            && service
-                .query_status()
-                .map_err(io::Error::other)?
-                .current_state
-                != ServiceState::Stopped
-        {
-            std::thread::sleep(Duration::from_millis(250));
-        }
-    }
+    let _ = stop_and_wait(&service);
     service.delete().map_err(io::Error::other)?;
+    drop(service);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline
+        && manager
+            .open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS)
+            .is_ok()
+    {
+        std::thread::sleep(Duration::from_millis(100));
+    }
     println!("{DISPLAY_NAME} removed.");
     Ok(())
 }

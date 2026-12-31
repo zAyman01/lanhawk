@@ -4,6 +4,7 @@ import { saveSettings, useSettings } from "../settings";
 import { useHelperState } from "../store";
 import type { Settings } from "../types";
 import { field } from "./Page";
+import { Select } from "./Select";
 
 /** A label, an explanation, and one control. */
 export function SettingRow({
@@ -129,19 +130,13 @@ export function SettingSelect<K extends keyof Settings>({
   const { settings, save, error, disabled } = useSetting();
   return (
     <SettingRow id={id} label={label} hint={hint} error={error}>
-      <select
+      <Select
         id={id}
         disabled={disabled}
-        value={settings ? options.findIndex(([v]) => v === settings[name]) : -1}
-        onChange={(e) => void save({ [name]: options[Number(e.target.value)]![0] } as Partial<Settings>)}
-        className={field}
-      >
-        {options.map(([, text], i) => (
-          <option key={text} value={i}>
-            {text}
-          </option>
-        ))}
-      </select>
+        value={settings ? settings[name] : (null as Settings[K])}
+        options={options.map(([value, text]) => ({ value, label: text }))}
+        onChange={(value) => void save({ [name]: value } as Partial<Settings>)}
+      />
     </SettingRow>
   );
 }

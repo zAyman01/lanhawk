@@ -15,7 +15,11 @@ use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
 /// Payload: `UpdateStatus`.
 pub const UPDATE: &str = "lanhawk://update";
+/// Passed by the helper if an update ended early and reopened the old app.
+pub const UPDATE_FAILED_ARG: &str = "--update-failed";
 
+pub const RELEASE_TAG_PREFIX: &str = "https://github.com/zAyman01/lanhawk/releases/tag/v";
+const DOWNLOAD_PREFIX: &str = "https://github.com/zAyman01/lanhawk/releases/download/";
 const MANIFEST_URL: &str =
     "https://github.com/zAyman01/lanhawk/releases/latest/download/latest.json";
 /// Tauri's name for this build's target.
@@ -25,9 +29,10 @@ const CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Longest pause between two pieces of a response.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
-/// A working installer closes this app well within this.
-const INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
+/// Brief pause after `ApplyUpdate` succeeds so the UI paints "Installing".
+const EXIT_PAINT_DELAY: Duration = Duration::from_millis(300);
 const MANIFEST_MAX: usize = 64 * 1024;
+const NOTES_MAX_CHARS: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
@@ -40,6 +45,7 @@ pub enum UpdateState {
     UpToDate,
     Available {
         version: String,
+        notes: Option<String>,
     },
     /// `fraction` is 0..1, or `None` when the size is unknown.
     Downloading {
@@ -64,6 +70,8 @@ pub struct UpdateStatus {
 #[derive(Debug, Deserialize)]
 struct Manifest {
     version: String,
+    #[serde(default)]
+    notes: Option<String>,
     platforms: HashMap<String, Download>,
 }
 
@@ -76,7 +84,27 @@ struct Download {
 #[derive(Debug, Clone, PartialEq)]
 struct Found {
     version: Version,
+    notes: Option<String>,
     download: Download,
+}
+
+/// Normalizes and caps unsigned release notes as safe plain text.
+fn clean_notes(raw: Option<String>) -> Option<String> {
+    let raw = raw?;
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let filtered: String = normalized
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect();
+    let trimmed = filtered.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().count() <= NOTES_MAX_CHARS {
+        return Some(trimmed.to_owned());
+    }
+    let kept: String = trimmed.chars().take(NOTES_MAX_CHARS - 1).collect();
+    Some(format!("{}…", kept.trim_end()))
 }
 
 /// The update a manifest offers, if it is newer than `current`.
@@ -93,10 +121,14 @@ fn newer(manifest: &[u8], current: Version) -> Result<Option<Found>, String> {
         return Ok(None);
     }
     let download = m.platforms.get(PLATFORM).cloned().ok_or_else(bad)?;
-    if !download.url.starts_with("https://") {
+    if !download.url.starts_with(DOWNLOAD_PREFIX) {
         return Err(bad());
     }
-    Ok(Some(Found { version, download }))
+    Ok(Some(Found {
+        version,
+        notes: clean_notes(m.notes),
+        download,
+    }))
 }
 
 #[derive(Debug)]
@@ -117,13 +149,19 @@ fn is_busy(s: &UpdateState) -> bool {
 }
 
 impl Updates {
-    pub fn new() -> Arc<Updates> {
+    pub fn new(update_failed: bool) -> Arc<Updates> {
+        let state = if !updates_enabled() {
+            UpdateState::Off
+        } else if update_failed {
+            UpdateState::Failed {
+                reason: "The previous update did not finish. Try again or download it from GitHub."
+                    .to_owned(),
+            }
+        } else {
+            UpdateState::Idle
+        };
         Arc::new(Updates {
-            state: Mutex::new(if updates_enabled() {
-                UpdateState::Idle
-            } else {
-                UpdateState::Off
-            }),
+            state: Mutex::new(state),
             found: Mutex::new(None),
         })
     }
@@ -190,6 +228,7 @@ impl Updates {
         let state = match &result {
             Ok(Some(f)) => UpdateState::Available {
                 version: f.version.to_string(),
+                notes: f.notes.clone(),
             },
             Ok(None) => UpdateState::UpToDate,
             Err(reason) => UpdateState::Failed {
@@ -198,6 +237,29 @@ impl Updates {
         };
         *lock(&self.found) = result.ok().flatten();
         self.set(app, state);
+    }
+
+    /// Runs an update check initiated from the tray menu. When the window is
+    /// hidden, reports the result with a toast without stealing focus.
+    pub async fn check_from_tray(&self, app: &AppHandle) {
+        self.check(app).await;
+        if crate::tray::window_shown(app) {
+            return;
+        }
+        use tauri_plugin_notification::NotificationExt;
+        let (title, body) = match lock(&self.state).clone() {
+            UpdateState::Available { version, .. } => (
+                "Update available".to_owned(),
+                format!("Lanhawk {version} is ready. Open Settings to review and install it."),
+            ),
+            UpdateState::UpToDate => (
+                "Lanhawk is up to date".to_owned(),
+                format!("You are running version {}.", Version::current()),
+            ),
+            UpdateState::Failed { reason } => ("Update check failed".to_owned(), reason),
+            _ => return,
+        };
+        let _ = app.notification().builder().title(title).body(body).show();
     }
 
     pub async fn install(&self, app: &AppHandle, backend: &AppBackend) {
@@ -243,8 +305,16 @@ impl Updates {
                 signature: found.download.signature.clone(),
             })
             .await?;
-        tokio::time::sleep(INSTALL_TIMEOUT).await;
-        Err("The update did not finish. Try again later.".to_owned())
+        // Let the UI paint "Installing", then drop our single-instance handle
+        // and tray icon and exit cleanly so the helper waits on our PID and
+        // launches NSIS without fighting `prevent_close()`.
+        tokio::time::sleep(EXIT_PAINT_DELAY).await;
+        if let Some(release) = app.try_state::<crate::instance::InstanceRelease>() {
+            release.release();
+        }
+        let _ = app.remove_tray_by_id(crate::tray::TRAY_ID);
+        app.exit(0);
+        Ok(())
     }
 
     async fn download(
@@ -321,11 +391,13 @@ mod tests {
     use super::*;
 
     const NOW: Version = Version(0, 1, 0);
+    const GOOD_URL: &str =
+        "https://github.com/zAyman01/lanhawk/releases/download/v0.2.0/Lanhawk_0.2.0_x64-setup.exe";
 
     fn manifest(version: &str, platform: &str, url: &str) -> Vec<u8> {
         serde_json::json!({
             "version": version,
-            "notes": "ignored",
+            "notes": "- Faster startup\r\n- Fix tray icon",
             "platforms": { platform: { "url": url, "signature": "c2ln" } }
         })
         .to_string()
@@ -335,18 +407,22 @@ mod tests {
     #[test]
     fn newer_version_found() {
         for v in ["0.2.0", "v0.2.0"] {
-            let f = newer(&manifest(v, PLATFORM, "https://x/a.exe"), NOW)
+            let f = newer(&manifest(v, PLATFORM, GOOD_URL), NOW)
                 .unwrap()
                 .unwrap();
             assert_eq!(f.version, Version(0, 2, 0));
-            assert_eq!(f.download.url, "https://x/a.exe");
+            assert_eq!(f.download.url, GOOD_URL);
+            assert_eq!(
+                f.notes.as_deref(),
+                Some("- Faster startup\n- Fix tray icon")
+            );
         }
     }
 
     #[test]
     fn same_or_older_is_up_to_date() {
         for v in ["0.1.0", "0.0.9"] {
-            assert_eq!(newer(&manifest(v, PLATFORM, "https://x"), NOW), Ok(None));
+            assert_eq!(newer(&manifest(v, PLATFORM, GOOD_URL), NOW), Ok(None));
         }
     }
 
@@ -354,11 +430,26 @@ mod tests {
     fn unusable_manifests_are_errors() {
         for m in [
             b"<html>".to_vec(),
-            manifest("next", PLATFORM, "https://x"),
-            manifest("0.2.0", "darwin-aarch64", "https://x"),
+            manifest("next", PLATFORM, GOOD_URL),
+            manifest("0.2.0", "darwin-aarch64", GOOD_URL),
             manifest("0.2.0", PLATFORM, "http://x"),
+            manifest("0.2.0", PLATFORM, "https://evil.example/Lanhawk.exe"),
         ] {
             assert!(newer(&m, NOW).is_err());
         }
+    }
+
+    #[test]
+    fn notes_are_sanitized_and_capped() {
+        assert_eq!(clean_notes(None), None);
+        assert_eq!(clean_notes(Some("   \r\n\t  ".into())), None);
+        assert_eq!(
+            clean_notes(Some("ok\x00\x07\r\nnext".into())),
+            Some("ok\nnext".into())
+        );
+        let long = "a".repeat(NOTES_MAX_CHARS + 50);
+        let capped = clean_notes(Some(long)).unwrap();
+        assert_eq!(capped.chars().count(), NOTES_MAX_CHARS);
+        assert!(capped.ends_with('…'));
     }
 }

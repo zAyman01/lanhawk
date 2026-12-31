@@ -5,6 +5,8 @@ import type { Device } from "../types";
 import { displayName, isNew } from "../devices";
 import { ago, ipKey, typeLabel } from "../format";
 import { duration, ease } from "../motion";
+import { cardSurface } from "./Page";
+import { Tooltip } from "./Tooltip";
 
 type SortKey = "name" | "ip" | "vendor" | "type" | "last_seen";
 
@@ -89,14 +91,14 @@ export function DeviceList({
 
   if (devices.length === 0) {
     return (
-      <div className="grid place-items-center rounded-card border border-line bg-surface p-16 text-muted">
+      <div className={`grid place-items-center p-16 text-muted ${cardSurface}`}>
         Looking for devices… the first scan takes up to a minute.
       </div>
     );
   }
 
   return (
-    <div className="@container overflow-hidden rounded-card border border-line bg-surface">
+    <div className={`@container overflow-hidden ${cardSurface}`}>
       <table className="w-full border-collapse text-sm">
         <thead className="text-left text-muted">
           <tr className="border-b border-line">
@@ -167,9 +169,9 @@ export function DeviceList({
                 <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
                   <span className="flex max-w-full items-center gap-2">
                     <OnlineDot online={d.online} />
-                    <span className="truncate font-medium text-fg" title={displayName(d)}>
-                      {displayName(d)}
-                    </span>
+                    <Tooltip content={displayName(d)} overflowOnly>
+                      <span className="truncate font-medium text-fg">{displayName(d)}</span>
+                    </Tooltip>
                     {d.pinned && <Pin className="size-3 shrink-0 text-muted" role="img" aria-label="Pinned" />}
                   </span>
                   {d.private_mac && <Badge tone="muted">Private MAC</Badge>}

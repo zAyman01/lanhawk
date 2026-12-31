@@ -32,13 +32,14 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = args.first().map(String::as_str).unwrap_or("");
+    let mut _log = None;
     let result = match cmd {
         "service" => {
             // Lock the data dir down before writing logs into it. If that
             // fails, run without a log file; the service then fails cleanly
             // in `run_service`, which re-checks it.
             let dir = paths::data_dir(None);
-            let _log = paths::secure_data_dir(&dir)
+            _log = paths::secure_data_dir(&dir)
                 .ok()
                 .and_then(|()| init_logging(&dir, false));
             service::run_dispatcher()
@@ -54,11 +55,18 @@ fn main() -> ExitCode {
             };
             console(paths::data_dir(Some(dir)))
         }
-        "install" | "repair" => match (args.get(1).map(String::as_str), args.get(2)) {
-            (None, _) => service::install(None),
-            (Some("--user-sid"), Some(sid)) => service::install(Some(sid.clone())),
-            _ => return usage(),
-        },
+        "install" | "repair" => {
+            let user_sid = match (args.get(1).map(String::as_str), args.get(2)) {
+                (None, _) => None,
+                (Some("--user-sid"), Some(sid)) => Some(sid.clone()),
+                _ => return usage(),
+            };
+            let dir = paths::data_dir(None);
+            _log = paths::secure_data_dir(&dir)
+                .ok()
+                .and_then(|()| init_logging(&dir, true));
+            service::install(user_sid)
+        }
         "uninstall" => service::uninstall(),
         _ => return usage(),
     };
@@ -96,7 +104,7 @@ fn console(dir: PathBuf) -> std::io::Result<()> {
             let _ = tokio::signal::ctrl_c().await;
             let _ = stop_tx.send(true);
         });
-        runtime::run(dir, sid, stop_rx, None).await
+        runtime::run(dir, sid, stop_rx, None, || {}).await
     })
 }
 

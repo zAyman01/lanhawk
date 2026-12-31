@@ -16,7 +16,7 @@ use serde::Serialize;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{Notify, broadcast, mpsc, watch};
 use tokio::time::{Instant, MissedTickBehavior, interval, interval_at};
 
 /// Payload: `lanhawk_core::Event`.
@@ -27,6 +27,8 @@ pub const RESYNC: &str = "lanhawk://resync";
 pub const HELPER_STATE: &str = "lanhawk://helper_state";
 
 const RETRY_EVERY: Duration = Duration::from_secs(10);
+const REPAIR_RECONNECT_TIMEOUT: Duration = Duration::from_secs(6);
+const REPAIR_RECONNECT_POLL: Duration = Duration::from_millis(500);
 const SWEEP_EVERY: Duration = Duration::from_secs(60);
 const CLOSED_POLL: Duration = Duration::from_secs(1);
 /// Renewal of the helper's 30 s live lease while the Metrics page is open.
@@ -62,6 +64,8 @@ enum Link {
 #[derive(Debug)]
 pub struct AppBackend {
     state: Mutex<(HelperState, Link)>,
+    state_tx: watch::Sender<HelperState>,
+    retry_now: Notify,
     fallback: Fallback,
     known: Known,
     toasts: Arc<Mutex<ToastLimiter>>,
@@ -71,8 +75,11 @@ pub struct AppBackend {
 
 impl AppBackend {
     pub fn new() -> Arc<AppBackend> {
+        let initial = HelperState::Connecting;
         Arc::new(AppBackend {
-            state: Mutex::new((HelperState::Connecting, Link::Local)),
+            state: Mutex::new((initial.clone(), Link::Local)),
+            state_tx: watch::Sender::new(initial),
+            retry_now: Notify::new(),
             fallback: Fallback::new(),
             known: Known::default(),
             toasts: Arc::default(),
@@ -123,11 +130,71 @@ impl AppBackend {
 
     fn set(&self, app: &AppHandle, state: HelperState, link: Link) {
         *self.lock() = (state.clone(), link);
+        let _ = self.state_tx.send(state.clone());
         // The helper and the fallback number their devices each in its own way.
         self.known.replace(vec![], &[], vec![]);
         let _ = app.emit(HELPER_STATE, &state);
         let _ = app.emit(RESYNC, ());
         self.show_standing(app);
+    }
+
+    async fn try_reconnect(
+        &self,
+        app: &AppHandle,
+        reason: &mut FallbackReason,
+    ) -> Option<PipeClient> {
+        match PipeClient::connect(PIPE_NAME, APP_VERSION).await {
+            Ok(c) => Some(c),
+            Err(e) => {
+                let now = reason_of(e);
+                if now != *reason {
+                    tracing::warn!(reason = ?now, "helper reconnect failed");
+                    *reason = now;
+                    let state = HelperState::Fallback {
+                        reason: reason.clone(),
+                    };
+                    self.lock().0 = state.clone();
+                    let _ = self.state_tx.send(state.clone());
+                    let _ = app.emit(HELPER_STATE, state);
+                }
+                None
+            }
+        }
+    }
+
+    /// Nudges the fallback reconnect loop after an elevated repair finishes and
+    /// waits briefly for the connection to succeed.
+    pub async fn reconnect_after_repair(&self) -> Result<(), String> {
+        let mut rx = self.state_tx.subscribe();
+        if matches!(*rx.borrow_and_update(), HelperState::Connected { .. }) {
+            return Ok(());
+        }
+        let deadline = Instant::now() + REPAIR_RECONNECT_TIMEOUT;
+        let mut nudge = interval_at(Instant::now(), REPAIR_RECONNECT_POLL);
+        nudge.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = nudge.tick() => {
+                    self.retry_now.notify_one();
+                }
+                r = rx.changed() => {
+                    if r.is_err() {
+                        break;
+                    }
+                    if matches!(*rx.borrow_and_update(), HelperState::Connected { .. }) {
+                        return Ok(());
+                    }
+                }
+                _ = tokio::time::sleep_until(deadline) => break,
+            }
+        }
+        match self.helper_state() {
+            HelperState::Connected { .. } => Ok(()),
+            HelperState::Fallback { reason } => Err(repair_failure_text(&reason)),
+            HelperState::Connecting => {
+                Err("The background service is still starting. Try again in a moment.".to_owned())
+            }
+        }
     }
 
     /// Passes an event on to the UI, the toasts and the tray.
@@ -268,17 +335,16 @@ impl AppBackend {
                         let now = networks.borrow_and_update().clone();
                         self.publish(app, &Event::Networks(now)).await;
                     }
-                    _ = retry.tick() => match PipeClient::connect(PIPE_NAME, APP_VERSION).await {
-                        Ok(c) => return Some(c),
-                        Err(e) => {
-                            let now = reason_of(e);
-                            if now != reason {
-                                reason = now;
-                                let _ = app.emit(HELPER_STATE, HelperState::Fallback { reason: reason.clone() });
-                                self.lock().0 = HelperState::Fallback { reason: reason.clone() };
-                            }
+                    _ = retry.tick() => {
+                        if let Some(c) = self.try_reconnect(app, &mut reason).await {
+                            return Some(c);
                         }
-                    },
+                    }
+                    _ = self.retry_now.notified() => {
+                        if let Some(c) = self.try_reconnect(app, &mut reason).await {
+                            return Some(c);
+                        }
+                    }
                 }
             }
         };
@@ -358,6 +424,25 @@ fn reason_of(e: ClientError) -> FallbackReason {
     }
 }
 
+fn repair_failure_text(reason: &FallbackReason) -> String {
+    match reason {
+        FallbackReason::NotRunning => {
+            "Repair finished, but the background service is still not running. Try reinstalling Lanhawk."
+                .to_owned()
+        }
+        FallbackReason::VersionMismatch => {
+            "Repair finished, but the background service is still another version. Reinstall Lanhawk."
+                .to_owned()
+        }
+        FallbackReason::AccessDenied => {
+            "Repair finished, but access to the background service is still denied.".to_owned()
+        }
+        FallbackReason::Error(err) => {
+            format!("Repair finished, but could not connect ({err}).")
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,5 +451,15 @@ mod tests {
     fn errors_become_sentences() {
         assert_eq!(sentence("the device is online"), "The device is online.");
         assert_eq!(sentence("Try again later."), "Try again later.");
+    }
+
+    #[test]
+    fn repair_failure_messages() {
+        assert!(repair_failure_text(&FallbackReason::NotRunning).contains("still not running"));
+        assert!(
+            repair_failure_text(&FallbackReason::VersionMismatch).contains("still another version")
+        );
+        assert!(repair_failure_text(&FallbackReason::AccessDenied).contains("still denied"));
+        assert!(repair_failure_text(&FallbackReason::Error("boom".into())).contains("boom"));
     }
 }

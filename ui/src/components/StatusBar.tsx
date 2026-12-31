@@ -7,6 +7,7 @@ import { useHelperState } from "../store";
 import { useUpdate } from "../update";
 import type { Go } from "../pages";
 import type { HelperState, RouterStatus } from "../types";
+import { Tooltip } from "./Tooltip";
 
 type Tone = "good" | "warn" | "bad" | "muted";
 interface State {
@@ -24,14 +25,15 @@ export function StatusBar({ go }: { go: Go }) {
     <header className="flex min-h-12 shrink-0 flex-wrap items-center gap-x-6 border-b border-line px-4 py-2 text-sm text-muted sm:px-8">
       <Status label="Internet" {...internet[internetState(useSeries())]} />
       <Status label="Service" {...helperStatus(helper)} />
-      <button
-        type="button"
-        onClick={() => go("settings", blocked ? "monitoring" : "router")}
-        title={blocked ? "Scan settings" : "Router settings"}
-        className="min-w-0 rounded py-1 underline-offset-4 hover:underline"
-      >
-        <Status label="Router" {...(blocked ? NOT_SCANNED : routerStatus(router))} />
-      </button>
+      <Tooltip content={blocked ? "Scan settings" : "Router settings"} side="bottom">
+        <button
+          type="button"
+          onClick={() => go("settings", blocked ? "monitoring" : "router")}
+          className="min-w-0 rounded py-1 underline-offset-4 hover:underline"
+        >
+          <Status label="Router" {...(blocked ? NOT_SCANNED : routerStatus(router))} />
+        </button>
+      </Tooltip>
       {update?.type === "available" && (
         <button
           type="button"

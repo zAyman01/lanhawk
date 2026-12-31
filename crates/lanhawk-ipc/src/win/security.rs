@@ -6,12 +6,13 @@ use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-    ConvertStringSidToSidW, SDDL_REVISION_1,
+    ConvertStringSidToSidW, GetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT,
 };
 use windows::Win32::Security::{
-    GetTokenInformation, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY,
+    TOKEN_USER, TokenUser,
 };
-use windows::Win32::System::Pipes::{GetNamedPipeClientProcessId, GetNamedPipeServerProcessId};
+use windows::Win32::System::Pipes::GetNamedPipeClientProcessId;
 use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -94,29 +95,47 @@ pub fn current_user_sid() -> io::Result<String> {
     unsafe { process_user_sid(GetCurrentProcess()) }
 }
 
-/// A server is the real helper when it runs as LocalSystem (the service) or
-/// as this same user (console mode in development; that user could already
-/// do anything to us).
-pub(crate) fn server_trusted(server_sid: &str, me: &str) -> bool {
-    server_sid == "S-1-5-18" || server_sid == me
+/// A server is the real helper when the pipe object is owned by LocalSystem
+/// (`S-1-5-18`), BUILTIN\Administrators (`S-1-5-32-544`, LocalSystem's default
+/// kernel-object owner and elevated console mode's owner), or this same user
+/// (non-elevated console mode in development; that user could already do
+/// anything to us).
+pub(crate) fn server_trusted(owner_sid: &str, me: &str) -> bool {
+    owner_sid == "S-1-5-18" || owner_sid == "S-1-5-32-544" || owner_sid == me
 }
 
-/// String SID of the user running the server end of a client pipe.
+/// Owner SID of the pipe object on the server end of a client pipe handle.
+/// Reading the object's owner via `GetSecurityInfo` works from a non-elevated
+/// client because `FILE_GENERIC_READ` includes `READ_CONTROL`, whereas
+/// `OpenProcess` on a LocalSystem server fails with `ERROR_ACCESS_DENIED`.
 pub(crate) fn server_sid(pipe: HANDLE) -> io::Result<String> {
-    let mut pid = 0u32;
-    // SAFETY: `pipe` is a live client pipe handle owned by the caller.
+    let mut owner = PSID::default();
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: `pipe` is a live client pipe handle owned by the caller. On
+    // success `owner` points into `sd`, which is freed with `LocalFree` below
+    // after converting `owner` to a String.
     unsafe {
-        GetNamedPipeServerProcessId(pipe, &mut pid).map_err(io::Error::other)?;
-        let process =
-            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).map_err(io::Error::other)?;
-        let sid = process_user_sid(process);
-        let _ = CloseHandle(process);
+        let rc = GetSecurityInfo(
+            pipe,
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&mut owner),
+            None,
+            None,
+            None,
+            Some(&mut sd),
+        );
+        if rc.is_err() {
+            return Err(io::Error::from_raw_os_error(rc.0 as i32));
+        }
+        let sid = sid_to_string(owner);
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
         sid
     }
 }
 
-/// String SID of the user running the process on the other end of the pipe.
-pub(crate) fn client_sid(pipe: HANDLE) -> io::Result<String> {
+/// PID and string SID of the user running the process on the other end of the pipe.
+pub(crate) fn client_identity(pipe: HANDLE) -> io::Result<(u32, String)> {
     let mut pid = 0u32;
     // SAFETY: `pipe` is a live server pipe handle owned by the caller.
     unsafe {
@@ -125,7 +144,7 @@ pub(crate) fn client_sid(pipe: HANDLE) -> io::Result<String> {
             OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).map_err(io::Error::other)?;
         let sid = process_user_sid(process);
         let _ = CloseHandle(process);
-        sid
+        Ok((pid, sid?))
     }
 }
 
@@ -150,6 +169,20 @@ pub fn token_sid(token: &OwnedHandle) -> io::Result<String> {
 }
 
 /// # Safety
+/// `sid` must be a valid pointer to a SID that outlives this call.
+unsafe fn sid_to_string(sid: PSID) -> io::Result<String> {
+    let mut s = PWSTR::null();
+    // SAFETY: caller guarantees `sid` is valid; `s` is LocalAlloc'd on success
+    // and freed below after copying to a Rust String.
+    unsafe {
+        ConvertSidToStringSidW(sid, &mut s).map_err(io::Error::other)?;
+        let out = s.to_string().map_err(io::Error::other);
+        let _ = LocalFree(Some(HLOCAL(s.0.cast())));
+        out
+    }
+}
+
+/// # Safety
 /// `token` must be a valid token handle with TOKEN_QUERY access.
 unsafe fn token_user_sid(token: HANDLE) -> io::Result<String> {
     let mut len = 0u32;
@@ -170,11 +203,7 @@ unsafe fn token_user_sid(token: HANDLE) -> io::Result<String> {
         )
         .map_err(io::Error::other)?;
         let user = &*(buf.as_ptr().cast::<TOKEN_USER>());
-        let mut s = PWSTR::null();
-        ConvertSidToStringSidW(user.User.Sid, &mut s).map_err(io::Error::other)?;
-        let out = s.to_string().map_err(io::Error::other);
-        let _ = LocalFree(Some(HLOCAL(s.0.cast())));
-        out
+        sid_to_string(user.User.Sid)
     }
 }
 
@@ -186,9 +215,11 @@ mod tests {
     fn server_trust() {
         let me = "S-1-5-21-1-2-3-1000";
         assert!(server_trusted("S-1-5-18", me));
+        assert!(server_trusted("S-1-5-32-544", me));
         assert!(server_trusted(me, me));
         assert!(!server_trusted("S-1-5-21-1-2-3-1001", me));
         assert!(!server_trusted("S-1-5-19", me));
+        assert!(!server_trusted("S-1-5-20", me));
     }
 
     #[test]

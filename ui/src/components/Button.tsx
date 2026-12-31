@@ -1,8 +1,8 @@
 const looks = {
-  plain: "border border-line hover:bg-surface-2",
+  plain: "border border-edge bg-surface-2/40 hover:bg-surface-2",
   // The border shows in Windows contrast themes, which drop the background.
-  primary: "border border-transparent bg-accent/10 font-medium text-accent hover:bg-accent/15",
-  danger: "border border-line text-bad hover:bg-surface-2",
+  primary: "border border-transparent bg-accent/12 font-medium text-accent hover:bg-accent/18",
+  danger: "border border-edge text-bad hover:bg-bad/10",
 } as const;
 
 interface Props extends React.ComponentProps<"button"> {

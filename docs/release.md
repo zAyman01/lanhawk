@@ -24,9 +24,9 @@ The first release went out before the steps below were done, in a private reposi
 
 ## Each release
 
-1. Set the new version in `Cargo.toml` (`[workspace.package]`), `crates/lanhawk-app/tauri.conf.json` and `ui/package.json`. Use `major.minor.patch` only; the helper refuses anything else, and anything not newer than what is installed. Move "New since v0.1.0" out of the README and into the release notes.
+1. Set the new version in `Cargo.toml` (`[workspace.package]`), `crates/lanhawk-app/tauri.conf.json` and `ui/package.json`. Use `major.minor.patch` only; the helper refuses anything else, and anything not newer than what is installed. Add a `## <version>` section to `CHANGELOG.md`; `scripts/release.mjs` copies it (capped at 4096 characters) into `latest.json` as plain-text `notes`.
 2. Check that CI is green on the commit (`.github/workflows/`), or run its checks locally (see the README).
-3. Build and sign:
+3. Build and sign (keeping the private key offline on your machine — never commit it or upload it to CI secrets):
 
    ```powershell
    $env:TAURI_SIGNING_PRIVATE_KEY_PATH = "$HOME\lanhawk-update.key"
@@ -34,7 +34,7 @@ The first release went out before the steps below were done, in a private reposi
    ```
 
 4. Test the installer on a clean Windows 11 machine, and as an update over the previous release.
-5. Create the GitHub release `v<version>` and attach the installer and `latest.json` from `target\release\bundle\nsis\`. It must be a full release: GitHub's `latest` link skips drafts and pre-releases.
+5. Create a **draft** GitHub release `v<version>`, upload `Lanhawk_<version>_x64-setup.exe` first and `latest.json` second from `target\release\bundle\nsis\`, then publish the release. Publishing atomically after both assets are uploaded prevents clients from seeing `latest.json` with a missing installer. It must be a full release: GitHub's `latest` link skips drafts and pre-releases.
 
 ## What protects an update
 

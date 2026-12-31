@@ -1,6 +1,7 @@
 import { Download } from "lucide-react";
 import { csv, localStamp, type Cell } from "../csv";
 import { Button } from "./Button";
+import { Tooltip } from "./Tooltip";
 
 interface Props {
   /** File name without its date and ending, e.g. "devices". */
@@ -23,9 +24,11 @@ export function ExportButton({ name, header, rows, disabled }: Props) {
     window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
   };
   return (
-    <Button onClick={save} disabled={disabled} title="Saves a CSV file in your Downloads folder">
-      <Download className="size-4" aria-hidden />
-      Export
-    </Button>
+    <Tooltip content="Saves a CSV file in your Downloads folder" side="bottom">
+      <Button onClick={save} disabled={disabled}>
+        <Download className="size-4" aria-hidden />
+        Export
+      </Button>
+    </Tooltip>
   );
 }
