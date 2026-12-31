@@ -2451,7 +2451,7 @@ dependencies = [
 
 [[package]]
 name = "lanhawk-app"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "lanhawk-core",
  "lanhawk-ipc",
@@ -2475,7 +2475,7 @@ dependencies = [
 
 [[package]]
 name = "lanhawk-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -2484,7 +2484,7 @@ dependencies = [
 
 [[package]]
 name = "lanhawk-helper"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2512,7 +2512,7 @@ dependencies = [
 
 [[package]]
 name = "lanhawk-ipc"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "lanhawk-core",
  "proptest",
@@ -2526,7 +2526,7 @@ dependencies = [
 
 [[package]]
 name = "lanhawk-metrics"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bytes",
  "futures-util",
@@ -2541,7 +2541,7 @@ dependencies = [
 
 [[package]]
 name = "lanhawk-router"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "aes",
  "async-trait",
@@ -2566,7 +2566,7 @@ dependencies = [
 
 [[package]]
 name = "lanhawk-scan"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "lanhawk-core",
  "mdns-sd",
@@ -2579,7 +2579,7 @@ dependencies = [
 
 [[package]]
 name = "lanhawk-store"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "lanhawk-core",
  "rusqlite",
@@ -2591,7 +2591,7 @@ dependencies = [
 
 [[package]]
 name = "lanhawk-usage"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ferrisetw",
  "jiff 1.0.2",
@@ -2602,7 +2602,7 @@ dependencies = [
 
 [[package]]
 name = "lanhawk-wifi"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "proptest",
  "serde",

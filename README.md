@@ -2,7 +2,7 @@
 
 *Lanhawk*: a hawk watching over your LAN. A Rust desktop app for Windows 11 that sees everything on your network, measures it, and helps you manage and optimize it, with an AI agent (planned for v0.3) that proposes configuration changes for you to approve.
 
-Status: v0.1.1 is the latest release. It has no AI features yet; those come in v0.2 (assistant) and v0.3 (agent).
+Status: v0.1.2 is the latest release. It has no AI features yet; those come in v0.2 (assistant) and v0.3 (agent).
 
 - Requirements: [docs/requirements.md](docs/requirements.md)
 - v0.1 spec: [docs/spec-v0.1.md](docs/spec-v0.1.md)
@@ -12,15 +12,15 @@ Status: v0.1.1 is the latest release. It has no AI features yet; those come in v
 
 Needs 64-bit Windows 11.
 
-1. Download `Lanhawk_0.1.1_x64-setup.exe` from [Releases](https://github.com/zAyman01/lanhawk/releases).
+1. Download `Lanhawk_0.1.2_x64-setup.exe` from [Releases](https://github.com/zAyman01/lanhawk/releases).
 2. Run it and accept the administrator prompt; the installer sets up the background service. The installer is not signed, so SmartScreen may warn first: choose **More info**, then **Run anyway**.
 3. Lanhawk opens with a short setup guide. Closing the window keeps it in the tray; **Quit** in the tray menu exits the app, and the service keeps recording. The app also starts with Windows, which you can turn off in Settings.
 
 To uninstall, use Windows **Settings > Apps**. Your history and saved router logins stay in `%ProgramData%\Lanhawk`; delete that folder to remove them.
 
-Limits of v0.1.1:
+Limits of v0.1.2:
 
-- **No automatic updates.** Install newer versions by running their installer over this one. Your data is kept.
+- **Automatic updates need a public repository.** Signed silent updates are enabled in this build, but checks against GitHub Releases only work once the repository is public. Until then, install newer versions over this one; your data is kept.
 - **Router logins** have been tested against recorded and simulated routers only, not real hardware. Data use per device needs an OpenWrt router with `nlbwmon` or a MikroTik router with Kid Control.
 
 ## Vision
@@ -54,7 +54,7 @@ One beautiful window that answers: who is on my network, what are they using, ho
 ## Key decisions
 
 - **Router support is dynamic.** Lanhawk fingerprints the gateway, picks the best adapter, and shows only what that router supports. The adapters are listed under [Development](#development).
-- **Plug and play.** One installer sets up the app and a background service. The service keeps recording while the app is closed; the user never manages it. Single UAC prompt at install, silent updates after that (off in v0.1.1).
+- **Plug and play.** One installer sets up the app and a background service. The service keeps recording while the app is closed; the user never manages it. Single UAC prompt at install, signed silent updates after that.
 - **No packet capture.** No Npcap, no traffic interception.
 - **Local and private.** All data stays on the PC. No telemetry.
 - **AI is pluggable via `.env`** (from v0.2; nothing reads these yet). `LANHAWK_AI_PROVIDER=ollama|gemini`, plus `GEMINI_API_KEY`, `GEMINI_MODEL`, `OLLAMA_HOST`, `OLLAMA_MODEL`. `.env` is gitignored; see `.env.example`. Embeddings follow the provider.
@@ -113,7 +113,7 @@ Layout: `crates/` holds the Rust workspace (`lanhawk-app` is the Tauri app, `lan
 
 These need the project owner. [docs/release.md](docs/release.md) has the steps.
 
-- **Update key.** `crates/lanhawk-core/update-key.pub` is empty, so updates are off until the owner creates a key. The app reads updates without signing in to GitHub, so this repository must also be public for them to work.
+- **Update key.** `crates/lanhawk-core/update-key.pub` is populated and offline signing is configured via `$HOME\lanhawk-update.key`. The app reads updates without signing in to GitHub, so this repository must be public for them to work.
 - **Code-signing certificate.** Without one, SmartScreen warns about the installer.
 - **Speed test server terms.** Speed tests use Cloudflare's endpoints. Confirm that Cloudflare's terms allow this in a distributed third-party app; otherwise switch the default `SpeedTestServer` to M-Lab ndt7 and say so in onboarding.
 - **Device matrix.** Spec section 7 lists the hardware to test on; [docs/m4-m5-acceptance.md](docs/m4-m5-acceptance.md) and [docs/m6-acceptance.md](docs/m6-acceptance.md) say what has been checked so far.
